@@ -1,0 +1,12 @@
+node_modules/
+out/
+dist/
+.vite/
+*.log
+.DS_Store
+
+# Local, secret-bearing environment files inside collections
+**/environments/*.local.yaml
+
+# TypeScript incremental build info
+*.tsbuildinfo
