@@ -1,0 +1,28 @@
+[package]
+name = "apiman-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+indexmap = { version = "2", features = ["serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+flate2 = "1"
+brotli = "9"
+rquickjs = "0.15"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.23"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fastrand = "2"
+thiserror = "2"
+notify = "9"
+dirs = "7"
+shell-words = "1"
+
+[dev-dependencies]
+tempfile = "3"
