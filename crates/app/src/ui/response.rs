@@ -7,7 +7,7 @@ use egui::{Align, Align2, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec
 
 use apiman_core::{ExecResult, HttpResponse, LogLevel};
 
-use crate::app::{Action, App, BodyViewCache, ModalKind, RespTab};
+use crate::app::{Action, App, BodyViewCache, ImageCache, ModalKind, RespTab};
 use crate::body_view;
 use crate::code_editor::{self, EditorOptions};
 use crate::theme::{self, Palette};
@@ -81,7 +81,7 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
 
     let raw = ws.ui.raw;
     match tab {
-        RespTab::Body => body(ui, id, &response, raw, prefs.wrap_response, &mut ws.ui.body_views, actions, &p),
+        RespTab::Body => body(ui, id, &response, raw, prefs.wrap_response, &mut ws.ui.body_views, &mut ws.ui.images, actions, &p),
         RespTab::Headers => scroll(ui, "resp-headers", |ui| {
             let rows: Vec<(String, String)> = response.headers.clone();
             pairs_table(ui, &rows, &p);
@@ -263,6 +263,31 @@ fn status_line(ui: &mut Ui, result: &ExecResult, response: &HttpResponse, p: &Pa
     });
 }
 
+/// The URI an image response is shown under. Its bytes are handed to egui
+/// once, not copied every frame; the old response's image is forgotten.
+fn image_uri(
+    ctx: &egui::Context,
+    images: &mut std::collections::HashMap<String, ImageCache>,
+    id: &str,
+    response: &HttpResponse,
+    content_type: &str,
+) -> String {
+    if let Some(image) = images.get(id).filter(|i| i.is_of(&response.body)) {
+        return image.uri.clone();
+    }
+    if let Some(old) = images.remove(id) {
+        ctx.forget_image(&old.uri);
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The extension tells the loaders the format.
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let uri = format!("bytes://response-{n}-{}", mime.replace('/', "."));
+    ctx.include_bytes(uri.clone(), response.body.to_vec());
+    images.insert(id.to_string(), ImageCache { body: Arc::downgrade(&response.body), uri: uri.clone() });
+    uri
+}
+
 #[allow(clippy::too_many_arguments)]
 fn body(
     ui: &mut Ui,
@@ -271,6 +296,7 @@ fn body(
     raw: bool,
     wrap_pref: bool,
     cache: &mut std::collections::HashMap<String, BodyViewCache>,
+    images: &mut std::collections::HashMap<String, ImageCache>,
     actions: &mut Vec<Action>,
     p: &Palette,
 ) {
@@ -281,9 +307,9 @@ fn body(
     let content_type = response.content_type().unwrap_or("").to_string();
     if !response.is_text {
         if content_type.starts_with("image/") && !content_type.contains("svg") {
-            let uri = format!("bytes://response-{}-{}", Arc::as_ptr(&response.body) as usize, content_type.replace('/', "."));
+            let uri = image_uri(ui.ctx(), images, id, response, &content_type);
             egui::ScrollArea::both().id_salt("img").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::Image::from_bytes(uri, egui::load::Bytes::from(response.body.to_vec())).max_width(ui.available_width()).corner_radius(6));
+                ui.add(egui::Image::new(uri).max_width(ui.available_width()).corner_radius(6));
                 ui.add_space(8.0);
                 ui.label(RichText::new(format!("{content_type} · {}", widgets::format_size(response.body.len()))).size(12.0).color(p.text_faint));
             });
@@ -302,11 +328,10 @@ fn body(
         return;
     }
 
-    let ptr = Arc::as_ptr(&response.body) as usize;
-    let fresh = cache.get(id).is_some_and(|c| c.body_ptr == ptr && c.raw == raw);
+    let fresh = cache.get(id).is_some_and(|c| std::ptr::eq(c.body.as_ptr(), Arc::as_ptr(&response.body)) && c.raw == raw);
     if !fresh {
         let view = body_view::view_body(&response.text(), Some(&content_type), raw);
-        cache.insert(id.to_string(), BodyViewCache { body_ptr: ptr, raw, view: Arc::new(view) });
+        cache.insert(id.to_string(), BodyViewCache { body: Arc::downgrade(&response.body), raw, view: Arc::new(view) });
     }
     let view = cache.get(id).map(|c| c.view.clone()).expect("just cached");
     if let Some(notice) = &view.notice {

@@ -579,12 +579,52 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
     if dismissed { Outcome::Close } else { Outcome::Keep }
 }
 
+/// What a snippet is built from. Building reads upload files from disk, so
+/// the snippet is rebuilt when one of these changes, not every frame.
+#[derive(Clone, PartialEq)]
+struct SnippetKey {
+    lang: SnippetLang,
+    draft: apiman_core::RequestNode,
+    vars: apiman_core::VarMap,
+    headers: Vec<KeyValue>,
+    auth: apiman_core::Auth,
+    root: std::path::PathBuf,
+}
+
+#[derive(Clone)]
+struct SnippetCache {
+    key: SnippetKey,
+    code: Result<String, String>,
+}
+
+fn snippet_cache_id() -> Id {
+    Id::unique("snippet-cache")
+}
+
+pub(crate) fn snippet_code(ctx: &Context, ws: &Workspace, draft: &apiman_core::RequestNode, lang: SnippetLang) -> Result<String, String> {
+    let ancestors = ws.collection.ancestors(&draft.id);
+    let key = SnippetKey {
+        lang,
+        draft: draft.clone(),
+        vars: ws.scopes().flatten(),
+        headers: ws.collection.headers.clone(),
+        auth: build::effective_auth(draft, &ancestors, &ws.collection),
+        root: ws.collection.root_dir.clone(),
+    };
+    let id = snippet_cache_id();
+    let cached = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<SnippetCache>>(id).as_ref().filter(|c| c.key == key).map(|c| c.code.clone()));
+    if let Some(code) = cached {
+        return code;
+    }
+    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()) };
+    let code = build::build_request(draft, &ws.collection, &key.vars, &options).map(|sent| codegen::snippet(lang, &sent)).map_err(|e| e.0);
+    ctx.data_mut(|d| d.insert_temp(id, Some(SnippetCache { key, code: code.clone() })));
+    code
+}
+
 fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLang) -> Outcome {
     let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
     let Some(draft) = ws.drafts.get(request_id) else { return Outcome::Close };
-    let vars = ws.scopes().flatten();
-    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()) };
-    let built = build::build_request(draft, &ws.collection, &vars, &options);
     let mut copy = None;
     let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Variables are filled in from the active environment. Scripts are not run.", 720.0, |ui| {
         ui.horizontal(|ui| {
@@ -596,9 +636,8 @@ fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLan
             }
         });
         ui.add_space(10.0);
-        match &built {
-            Ok(sent) => {
-                let code = codegen::snippet(*lang, sent);
+        match snippet_code(ctx, ws, draft, *lang) {
+            Ok(code) => {
                 let mut view: &str = &code;
                 let highlight = if matches!(lang, SnippetLang::Fetch) { Lang::JavaScript } else { Lang::Plain };
                 code_editor::show(ui, ("snippet", *lang as u8), &mut view, EditorOptions { lang: highlight, wrap: true, height: Some(320.0), ..Default::default() });
@@ -611,10 +650,13 @@ fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLan
             }
             Err(e) => {
                 let p = Palette::of(ui.ctx());
-                ui.label(RichText::new(format!("{}  {}", icon::WARNING, e.0)).color(p.rose));
+                ui.label(RichText::new(format!("{}  {e}", icon::WARNING)).color(p.rose));
             }
         }
     });
+    if dismissed {
+        ctx.data_mut(|d| d.remove::<Option<SnippetCache>>(snippet_cache_id()));
+    }
     if let Some(code) = copy {
         app.act(Action::Copy(code));
     }

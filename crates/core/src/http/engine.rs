@@ -192,11 +192,18 @@ impl Engine {
                 Ok(Ok(read)) => read,
             };
 
-            let encoding = headers.iter().find(|(n, _)| n == "content-encoding").map(|(_, v)| v.as_str());
-            let (body, cut) = decompress(raw, encoding);
+            // Decompressing up to the size cap is CPU work: done on the blocking
+            // pool, so other requests on this worker aren't held up.
+            let encoding = headers.iter().find(|(n, _)| n == "content-encoding").map(|(_, v)| v.clone());
+            let content_type = headers.iter().find(|(n, _)| n == "content-type").map(|(_, v)| v.clone());
+            let (body, cut, is_text) = tokio::task::spawn_blocking(move || {
+                let (body, cut) = decompress(raw, encoding.as_deref());
+                let is_text = is_textual(content_type.as_deref(), &body);
+                (body, cut, is_text)
+            })
+            .await
+            .map_err(|e| RequestError(format!("Could not decode the response: {e}")))?;
             truncated |= cut;
-            let content_type = headers.iter().find(|(n, _)| n == "content-type").map(|(_, v)| v.as_str());
-            let is_text = is_textual(content_type, &body);
 
             return Ok(HttpResponse {
                 status,

@@ -90,7 +90,9 @@ unchanged.
 - **Cookies**: a session cookie jar like a browser's, with a manager to inspect and delete them.
 - **Collection runner**: run a folder or the whole collection, with iterations, a delay, and
   stop-on-failure. Requests share one variable scope, so a login request can hand a token to
-  everything after it, and scripts can jump with `setNextRequest`.
+  everything after it, and scripts can jump with `setNextRequest`. Each result row keeps the
+  status, timing, tests, and console, not the body, so a long run stays light; the latest full
+  response of each request opens in its tab.
 - **Code generation**: cURL, JavaScript `fetch`, Python `requests`, HTTPie, and wget.
 - **Postman import and export**: reads v2.0 and v2.1 collections and environments, writes v2.1.
 - **Live reload**: edits from your editor, a `git pull`, or a branch switch appear without a

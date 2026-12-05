@@ -31,9 +31,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let filter = ws.ui.filter.trim().to_lowercase();
             egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
-                let mut tree = TreeCx { ws, actions: &mut actions, filter: &filter, p: &p, shown: 0 };
-                let children = tree.ws.collection.children.clone();
-                for node in &children {
+                // Borrowed, not cloned: the tree is drawn every frame. Folder
+                // toggles are the only change, applied once it's drawn.
+                let mut tree = TreeCx { ws: &*ws, actions: &mut actions, filter: &filter, p: &p, shown: 0, toggles: Vec::new() };
+                let collection = &tree.ws.collection;
+                for node in &collection.children {
                     tree.node(ui, node, 0);
                 }
                 if tree.shown == 0 {
@@ -52,6 +54,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let root = tree.ws.root().to_path_buf();
                 drop_target(ui, &response, &root, tree.actions, &p);
                 response.context_menu(|ui| new_menu(ui, &root, tree.actions));
+                for id in std::mem::take(&mut tree.toggles) {
+                    if !ws.ui.collapsed.remove(&id) {
+                        ws.ui.collapsed.insert(id);
+                    }
+                }
             });
             footer(ui, ws, &mut actions, &p);
             app.actions.extend(actions);
@@ -199,11 +206,13 @@ fn drop_target(ui: &Ui, response: &egui::Response, dir: &Path, actions: &mut Vec
 }
 
 struct TreeCx<'a> {
-    ws: &'a mut Workspace,
+    ws: &'a Workspace,
     actions: &'a mut Vec<Action>,
     filter: &'a str,
     p: &'a Palette,
     shown: usize,
+    /// Folders clicked open or shut this frame.
+    toggles: Vec<String>,
 }
 
 fn request_matches(r: &RequestNode, filter: &str) -> bool {
@@ -241,6 +250,9 @@ impl TreeCx<'_> {
     fn row(&self, ui: &mut Ui, depth: usize, active: bool) -> (Rect, egui::Response) {
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click_and_drag());
+        if !ui.is_rect_visible(rect) {
+            return (rect, response);
+        }
         let p = self.p;
         let row = Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.top()), Pos2::new(rect.right() - 6.0, rect.bottom()));
         if active {
@@ -258,10 +270,22 @@ impl TreeCx<'_> {
 
     fn folder(&mut self, ui: &mut Ui, f: &FolderNode, depth: usize) {
         self.shown += 1;
-        let p = *self.p;
         let collapsed = self.filter.is_empty() && self.ws.ui.collapsed.contains(&f.id);
         let (rect, response) = self.row(ui, depth, false);
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, !collapsed, &f.name));
+        // A row scrolled out of view keeps its space and nothing else.
+        if ui.is_rect_visible(rect) || response.context_menu_opened() {
+            self.folder_row(ui, f, depth, collapsed, rect, response);
+        }
+        if !collapsed {
+            for child in &f.children {
+                self.node(ui, child, depth + 1);
+            }
+        }
+    }
+
+    fn folder_row(&mut self, ui: &mut Ui, f: &FolderNode, depth: usize, collapsed: bool, rect: Rect, response: egui::Response) {
+        let p = *self.p;
         let x = rect.left() + 14.0 + depth as f32 * 14.0;
         let cy = rect.center().y;
         // Where the pointer is, not `hovered()`: pressing one of the buttons
@@ -309,11 +333,7 @@ impl TreeCx<'_> {
             self.actions.push(Action::SetupRun(f.dir_path.clone()));
         }
         if response.clicked() && !clicked_action {
-            if collapsed {
-                self.ws.ui.collapsed.remove(&f.id);
-            } else {
-                self.ws.ui.collapsed.insert(f.id.clone());
-            }
+            self.toggles.push(f.id.clone());
         }
         drop_target(ui, &response, &f.dir_path, self.actions, &p);
         let dir = f.dir_path.clone();
@@ -337,12 +357,6 @@ impl TreeCx<'_> {
                 actions.push(Action::ConfirmDelete(dir.clone(), name.clone()));
             }
         });
-
-        if !collapsed {
-            for child in &f.children {
-                self.node(ui, child, depth + 1);
-            }
-        }
     }
 
     fn request(&mut self, ui: &mut Ui, r: &RequestNode, depth: usize) {
@@ -351,6 +365,9 @@ impl TreeCx<'_> {
         let active = self.ws.active.as_deref() == Some(r.id.as_str());
         let (rect, response) = self.row(ui, depth, active);
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, active, &r.name));
+        if !(ui.is_rect_visible(rect) || response.context_menu_opened() || response.dragged()) {
+            return;
+        }
         let cy = rect.center().y;
         let x = rect.left() + 16.0 + depth as f32 * 14.0;
         // Show the draft's method and name when open, so edits show up live.

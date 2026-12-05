@@ -172,16 +172,26 @@ fn results(ui: &mut Ui, run: &mut RunState, actions: &mut Vec<Action>, p: &Palet
         if multi && row.iteration != last_iteration {
             last_iteration = row.iteration;
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                widgets::caption(ui, &format!("Iteration {}", row.iteration + 1));
-            });
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                // As widgets::caption draws it, without laying out a widget.
+                let mut job = egui::text::LayoutJob::default();
+                let format = egui::TextFormat { font_id: theme::semibold_font(10.5), color: p.text_faint, extra_letter_spacing: 0.6, ..Default::default() };
+                job.append(&format!("ITERATION {}", row.iteration + 1), 0.0, format);
+                let galley = ui.painter().layout_job(job);
+                let at = Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+                ui.painter().galley(at, galley, p.text_faint);
+            }
             ui.add_space(2.0);
         }
         let r = &row.result;
         let open = run.selected == Some(index);
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+        // Thousands of rows: one scrolled out of view keeps its space only.
+        if !open && !ui.is_rect_visible(rect) && !response.context_menu_opened() {
+            continue;
+        }
         if response.hovered() || open {
             ui.painter().rect_filled(rect, CornerRadius::same(7), if open { p.accent_soft } else { p.hover });
         }

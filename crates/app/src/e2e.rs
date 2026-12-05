@@ -158,6 +158,10 @@ fn create_send_chain_save_rename_run_delete() {
     assert_eq!(run.rows.len(), 4);
     let statuses: Vec<u16> = run.rows.iter().map(|r| r.result.response.as_ref().unwrap().status).collect();
     assert_eq!(statuses, vec![200, 200, 200, 200], "Login runs before Who am I (sidebar order)");
+    assert!(run.rows.iter().all(|r| r.result.response.as_ref().unwrap().body.is_empty()), "rows keep no bodies");
+    assert!(run.rows.iter().all(|r| r.result.sent.as_ref().unwrap().body.is_none()));
+    let latest = &app.ws.as_ref().unwrap().results[&renamed.id];
+    assert!(!latest.response.as_ref().unwrap().body.is_empty(), "the latest response keeps its body for the tab");
     assert_eq!(app.ws.as_ref().unwrap().active.as_deref(), Some(crate::app::RUNNER_TAB));
 
     // Delete closes the tab and removes the file.
@@ -455,4 +459,52 @@ fn a_script_unset_hides_an_environment_value_for_later_sends() {
     app.apply(Action::Send(id.clone()));
     wait(&mut app, "the second send", |a| a.ws.as_ref().unwrap().sending.is_empty());
     assert_eq!(app.ws.as_ref().unwrap().results[&id].error.as_deref(), Some("URL has unresolved variable: {{base_url}}"));
+}
+
+#[test]
+fn a_replaced_image_response_is_forgotten() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("i");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateRequest(root.clone(), "Pic".into()));
+    let id = find(&app, "Pic").id;
+    let body = Arc::new(vec![1u8, 2, 3]);
+    let result = |body: &Arc<Vec<u8>>| ExecResult { response: Some(HttpResponse { body: Arc::clone(body), ..HttpResponse::default() }), ..ExecResult::default() };
+    let uri = "bytes://test-image.png";
+    app.ctx.include_bytes(uri, vec![1u8, 2, 3]);
+    {
+        let ws = app.ws.as_mut().unwrap();
+        ws.results.insert(id.clone(), result(&body));
+        ws.ui.images.insert(id.clone(), crate::app::ImageCache { body: Arc::downgrade(&body), uri: uri.into() });
+    }
+    app.drain_messages();
+    assert!(app.ws.as_ref().unwrap().ui.images.contains_key(&id), "still shown");
+    assert!(app.ctx.try_load_bytes(uri).is_ok());
+    app.ws.as_mut().unwrap().results.insert(id.clone(), result(&Arc::new(vec![4u8])));
+    app.drain_messages();
+    assert!(app.ws.as_ref().unwrap().ui.images.is_empty());
+    assert!(app.ctx.try_load_bytes(uri).is_err(), "egui let go of the bytes");
+}
+
+#[test]
+fn the_cached_snippet_follows_the_request_and_variables() {
+    use apiman_core::codegen::SnippetLang;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("n");
+    let mut app = setup(&root, "http://one.test");
+    app.apply(Action::CreateRequest(root.clone(), "Snip".into()));
+    let id = find(&app, "Snip").id;
+    let ctx = app.ctx.clone();
+    let code = |app: &App, lang| {
+        let ws = app.ws.as_ref().unwrap();
+        crate::ui::modals::snippet_code(&ctx, ws, &ws.drafts[&id], lang).unwrap()
+    };
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/a".into();
+    assert!(code(&app, SnippetLang::Curl).contains("http://one.test/a"));
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/b".into();
+    assert!(code(&app, SnippetLang::Curl).contains("http://one.test/b"), "an edit rebuilds it");
+    app.ws.as_mut().unwrap().runtime.insert("base_url".into(), "http://two.test".into());
+    assert!(code(&app, SnippetLang::Curl).contains("http://two.test/b"), "a variable change rebuilds it");
+    assert!(code(&app, SnippetLang::PythonRequests).contains("requests"), "so does the language");
 }

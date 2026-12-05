@@ -185,13 +185,31 @@ pub struct WorkspaceUi {
     pub move_query: Option<String>,
     /// Display form of each response body, computed once per response.
     pub body_views: HashMap<String, BodyViewCache>,
+    /// Image responses handed to egui, by request.
+    pub images: HashMap<String, ImageCache>,
     pub send_started: HashMap<String, Instant>,
 }
 
+/// Caches name their body weakly: a raw address could be reused by a later
+/// response, which would then show the old one; a weak reference keeps the
+/// address taken without keeping the body.
 pub struct BodyViewCache {
-    pub body_ptr: usize,
+    pub body: std::sync::Weak<Vec<u8>>,
     pub raw: bool,
     pub view: std::sync::Arc<crate::body_view::BodyView>,
+}
+
+/// egui keeps an image's bytes, pixels, and texture until its URI is
+/// forgotten, so each response gets its own URI, forgotten once replaced.
+pub struct ImageCache {
+    pub body: std::sync::Weak<Vec<u8>>,
+    pub uri: String,
+}
+
+impl ImageCache {
+    pub fn is_of(&self, body: &std::sync::Arc<Vec<u8>>) -> bool {
+        std::ptr::eq(self.body.as_ptr(), std::sync::Arc::as_ptr(body))
+    }
 }
 
 pub struct Workspace {
@@ -263,6 +281,7 @@ impl Workspace {
         rename_key(&mut self.sending, old, new);
         rename_key(&mut self.ui.send_started, old, new);
         rename_key(&mut self.ui.body_views, old, new);
+        rename_key(&mut self.ui.images, old, new);
         if let Some(result) = self.results.get_mut(new) {
             result.request_id = new.to_string();
         }
@@ -432,6 +451,19 @@ pub struct App {
 }
 
 /// Differences between two runtime scopes, as set/unset operations.
+/// A run row as the runner shows it: no request or response body. A run
+/// can make 10,000 requests; the latest full response of each is kept in
+/// `results`, and opens in its tab.
+fn without_bodies(mut result: ExecResult) -> ExecResult {
+    if let Some(response) = result.response.as_mut() {
+        response.body = Default::default();
+    }
+    if let Some(sent) = result.sent.as_mut() {
+        sent.body = None;
+    }
+    result
+}
+
 /// What a send did to the session: sets, and unsets (`None`). Applied to the
 /// workspace afterwards, since other sends may have changed it meanwhile.
 fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(String, Option<String>)> {
@@ -520,6 +552,20 @@ impl App {
     // Background messages
     // ---------------------------------------------------------------------
 
+    /// Has egui forget images whose response was replaced.
+    fn sweep_images(&mut self) {
+        let ctx = &self.ctx;
+        let Some(ws) = self.ws.as_mut() else { return };
+        let results = &ws.results;
+        ws.ui.images.retain(|id, image| {
+            let current = results.get(id).and_then(|r| r.response.as_ref()).is_some_and(|r| image.is_of(&r.body));
+            if !current {
+                ctx.forget_image(&image.uri);
+            }
+            current
+        });
+    }
+
     pub fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -550,7 +596,7 @@ impl App {
                             let id = run.renamed.get(&result.request_id).cloned().unwrap_or_else(|| result.request_id.clone());
                             result.request_id = id.clone();
                             ws.results.insert(id, result.clone());
-                            run.rows.push(RunRow { iteration, result });
+                            run.rows.push(RunRow { iteration, result: without_bodies(result) });
                         }
                     }
                 }
@@ -566,6 +612,7 @@ impl App {
                 }
             }
         }
+        self.sweep_images();
     }
 
     /// Saves edits made in the collection and environment modals once typing pauses.
@@ -690,6 +737,9 @@ impl App {
     /// Lets go of the open collection, stopping its sends and its run.
     fn drop_workspace(&mut self) {
         if let Some(old) = self.ws.take() {
+            for image in old.ui.images.values() {
+                self.ctx.forget_image(&image.uri);
+            }
             for sending in old.sending.values() {
                 sending.handle.abort();
             }
