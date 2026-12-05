@@ -40,6 +40,8 @@ impl eframe::App for ApiMan {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Closing the window with unsaved edits asks first.
         if ui.ctx().input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed {
+            // Pending autosaves first: one that fails is something to ask about.
+            self.app.flush_now();
             let names = self.app.dirty_names();
             if !names.is_empty() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);

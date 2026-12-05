@@ -313,3 +313,122 @@ fn leaving_a_collection_with_unsaved_edits_asks_first() {
     app.apply(Action::LoadWorkspace(root.clone()));
     assert_eq!(app.ws.as_ref().unwrap().drafts[&one].url, "");
 }
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn save_all_and_quit_stays_open_when_a_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("q");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateFolder(root.clone(), "Locked".into()));
+    app.apply(Action::CreateRequest(root.join("locked"), "One".into()));
+    let one = find(&app, "One").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&one).unwrap().url = "https://edited".into();
+    set_mode(&root.join("locked"), 0o500);
+    app.apply(Action::Quit { save: true });
+    set_mode(&root.join("locked"), 0o755);
+    assert!(!app.quit_confirmed, "still open");
+    assert_eq!(app.dirty_names(), vec!["One".to_string()]);
+    app.apply(Action::Quit { save: true });
+    assert!(app.quit_confirmed, "quits once saving works");
+}
+
+#[test]
+fn unsaved_work_survives_its_file_being_deleted_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("d");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateRequest(root.clone(), "Draft".into()));
+    let id = find(&app, "Draft").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "https://unsaved".into();
+    std::fs::remove_file(&id).unwrap();
+    app.refresh();
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.tabs.contains(&id), "the tab stays");
+    assert_eq!(ws.drafts[&id].url, "https://unsaved");
+    assert_eq!(app.dirty_names(), vec!["Draft".to_string()]);
+    app.apply(Action::Save(id.clone()));
+    assert!(std::fs::read_to_string(&id).unwrap().contains("https://unsaved"), "saving writes it back");
+    assert_eq!(find(&app, "Draft").id, id);
+}
+
+#[test]
+fn closing_a_collection_stops_its_sends_and_run() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("s");
+    let mut app = setup(&root, &base);
+    for name in ["A", "B", "C"] {
+        app.apply(Action::CreateRequest(root.clone(), name.into()));
+        let id = find(&app, name).id;
+        app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/slow".into();
+        app.apply(Action::Save(id));
+    }
+    let a = find(&app, "A").id;
+    app.apply(Action::Send(a.clone()));
+    let send = app.ws.as_ref().unwrap().sending[&a].handle.clone();
+    let options = apiman_core::http::runner::RunOptions { iterations: 5, delay_ms: 0, stop_on_failure: false };
+    app.apply(Action::StartRun(root.clone(), options));
+    let run = app.ws.as_ref().unwrap().run.as_ref().unwrap().abort.clone().unwrap();
+    app.apply(Action::CloseWorkspace);
+    assert!(app.ws.is_none());
+    let start = Instant::now();
+    while !(send.is_finished() && run.is_finished()) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the send and the run stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_autosave_stays_pending_and_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("m");
+    let mut app = setup(&root, "http://localhost");
+    {
+        let ws = app.ws.as_mut().unwrap();
+        ws.collection.variables.push(KeyValue::new("edited", "1"));
+        ws.meta_save_at = Some(Instant::now() - Duration::from_secs(1));
+    }
+    set_mode(&root, 0o500);
+    app.flush_debounced();
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.meta_save_at.is_some() && ws.meta_save_failed);
+    app.refresh();
+    assert!(app.ws.as_ref().unwrap().collection.variables.iter().any(|v| v.name == "edited"), "a reload keeps the edit");
+    assert_eq!(app.dirty_names(), vec!["Collection settings".to_string()]);
+    app.apply(Action::CloseWorkspace);
+    assert!(matches!(app.modal, Some(crate::app::Modal::Leave { .. })), "leaving asks");
+    app.modal = None;
+    set_mode(&root, 0o755);
+    app.flush_now();
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.meta_save_at.is_none() && !ws.meta_save_failed);
+    assert!(std::fs::read_to_string(root.join("collection.yaml")).unwrap().contains("edited"));
+}
+
+#[test]
+fn a_new_request_at_a_renamed_requests_old_path_gets_its_own_response() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("t");
+    let mut app = setup(&root, &base);
+    app.apply(Action::CreateRequest(root.clone(), "Original".into()));
+    let original = find(&app, "Original").id;
+    app.apply(Action::RenameRequest(original.clone(), "Renamed".into()));
+    let renamed = find(&app, "Renamed").id;
+    app.apply(Action::CreateRequest(root.clone(), "Original".into()));
+    assert_eq!(find(&app, "Original").id, original, "the old path is reused");
+    app.ws.as_mut().unwrap().drafts.get_mut(&original).unwrap().url = "{{base_url}}/login".into();
+    app.apply(Action::Send(original.clone()));
+    wait(&mut app, "the response", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.results.contains_key(&original));
+    assert!(!ws.results.contains_key(&renamed));
+}

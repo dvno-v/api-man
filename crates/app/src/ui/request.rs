@@ -36,6 +36,7 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
         header(app, ui, id, &p);
         ui.add_space(10.0);
         url_bar(app, ui, id, &lookup, &p);
+        file_gone(app, ui, id, &p);
         missing_vars(app, ui, id, &lookup, &p);
     });
     ui.add_space(6.0);
@@ -337,6 +338,34 @@ fn referenced(request: &RequestNode) -> Vec<String> {
         }
     }
     names
+}
+
+/// For an unsaved request whose file was deleted or moved outside the app.
+fn file_gone(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
+    let Some(ws) = app.ws.as_ref() else { return };
+    if ws.collection.find_request(id).is_some() {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(p.amber_soft)
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::WARNING).color(p.amber));
+                ui.label(RichText::new("This request's file was deleted or moved outside api-man. Your unsaved edits are kept here.").color(p.text).size(12.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link(RichText::new("Close and discard").size(12.5)).clicked() {
+                        app.actions.push(Action::CloseTabNow(id.to_string()));
+                    }
+                    if ui.link(RichText::new("Save to write it back").size(12.5)).clicked() {
+                        app.actions.push(Action::Save(id.to_string()));
+                    }
+                });
+            });
+        });
 }
 
 fn missing_vars(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette) {

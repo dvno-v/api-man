@@ -158,6 +158,10 @@ pub struct RunState {
     pub finished: Option<Instant>,
     pub selected: Option<usize>,
     pub stopped: bool,
+    /// Old id -> new id for requests renamed or moved while this run is
+    /// going, so their rows land on them. Scoped to the run: a request
+    /// created later at an old path is a different request.
+    pub renamed: HashMap<String, String>,
 }
 
 impl RunState {
@@ -202,7 +206,8 @@ pub struct Workspace {
     pub drafts: HashMap<String, RequestNode>,
     pub saved: HashMap<String, RequestNode>,
     pub results: HashMap<String, ExecResult>,
-    pub sending: HashMap<String, tokio::task::AbortHandle>,
+    /// Sends in flight, by the id the request has now.
+    pub sending: HashMap<String, Sending>,
     pub run: Option<RunState>,
     /// Kept alive for its side effect: dropping it stops watching.
     pub _watcher: Option<watcher::Watcher>,
@@ -211,26 +216,22 @@ pub struct Workspace {
     pub meta_save_at: Option<Instant>,
     /// Environments edited in the modal, saved after a pause.
     pub env_save_at: Option<Instant>,
-    /// Old id -> new id for requests renamed or moved, so a response that
-    /// was in flight still lands on the request.
-    pub forwarded: HashMap<String, String>,
+    /// The last autosave of collection settings failed; it is retried, and
+    /// leaving or quitting asks first.
+    pub meta_save_failed: bool,
+    pub env_save_failed: bool,
+}
+
+/// A send in flight. Its response comes back tagged with `token`, which
+/// stays valid when the request is renamed, unlike a path.
+pub struct Sending {
+    pub token: u64,
+    pub handle: tokio::task::AbortHandle,
 }
 
 impl Workspace {
     pub fn root(&self) -> &Path {
         &self.collection.root_dir
-    }
-
-    /// The id a request has now, following renames and moves.
-    pub fn resolve(&self, id: &str) -> String {
-        let mut id = id.to_string();
-        for _ in 0..32 {
-            match self.forwarded.get(&id) {
-                Some(next) => id = next.clone(),
-                None => break,
-            }
-        }
-        id
     }
 
     /// Moves everything kept under a request's id to its new id after its
@@ -266,10 +267,13 @@ impl Workspace {
             for row in run.rows.iter_mut().filter(|r| r.result.request_id == old) {
                 row.result.request_id = new.to_string();
             }
+            if run.running() {
+                for target in run.renamed.values_mut().filter(|t| *t == old) {
+                    *target = new.to_string();
+                }
+                run.renamed.insert(old.to_string(), new.to_string());
+            }
         }
-        // The new id is live again if this undoes an earlier rename.
-        self.forwarded.remove(new);
-        self.forwarded.insert(old.to_string(), new.to_string());
     }
 
     pub fn is_dirty(&self, id: &str) -> bool {
@@ -394,10 +398,13 @@ pub enum ModalKind {
 /// Results coming back from background work.
 pub enum Msg {
     TreeChanged(PathBuf),
-    Sent { root: PathBuf, id: String, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
+    Sent { root: PathBuf, token: u64, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
     Run { root: PathBuf, event: RunEvent },
     RunDone { root: PathBuf, summary: RunSummary, changes: Vec<(String, Option<String>)> },
 }
+
+/// How long a failed autosave waits before trying again.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
 
 pub struct App {
     pub rt: tokio::runtime::Runtime,
@@ -416,6 +423,8 @@ pub struct App {
     pub actions: Vec<Action>,
     /// Set once the user chose to quit despite unsaved edits.
     pub quit_confirmed: bool,
+    /// Tags each send, so its response finds the request after a rename.
+    next_token: u64,
 }
 
 /// Differences between two runtime scopes, as set/unset operations.
@@ -474,6 +483,7 @@ impl App {
             next_toast: 0,
             actions: Vec::new(),
             quit_confirmed: false,
+            next_token: 0,
         };
         if let Some(dir) = app.app_state.active_dir.clone()
             && Path::new(&dir).is_dir() {
@@ -515,9 +525,11 @@ impl App {
                         self.refresh();
                     }
                 }
-                Msg::Sent { root, id, result, changes } => {
+                Msg::Sent { root, token, result, changes } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
-                    let id = ws.resolve(&id);
+                    // Whichever request this send belongs to now. None: it was
+                    // cancelled, and what it did no longer counts.
+                    let Some(id) = ws.sending.iter().find(|(_, s)| s.token == token).map(|(id, _)| id.clone()) else { continue };
                     ws.sending.remove(&id);
                     ws.ui.send_started.remove(&id);
                     apply_changes(&mut ws.runtime, changes);
@@ -532,13 +544,7 @@ impl App {
                         RunEvent::Started { name, .. } => run.current = Some(name),
                         RunEvent::Finished { iteration, result, .. } => {
                             let mut result = *result;
-                            let mut id = result.request_id.clone();
-                            for _ in 0..32 {
-                                match ws.forwarded.get(&id) {
-                                    Some(next) => id = next.clone(),
-                                    None => break,
-                                }
-                            }
+                            let id = run.renamed.get(&result.request_id).cloned().unwrap_or_else(|| result.request_id.clone());
                             result.request_id = id.clone();
                             ws.results.insert(id, result.clone());
                             run.rows.push(RunRow { iteration, result });
@@ -564,17 +570,31 @@ impl App {
         let now = Instant::now();
         let Some(ws) = self.ws.as_mut() else { return };
         let mut errors = Vec::new();
+        // A failed write stays pending, so a reload doesn't swap the edits for
+        // what is on disk; it is retried, and reported once per failure.
         if ws.meta_save_at.is_some_and(|t| t <= now) {
-            ws.meta_save_at = None;
-            if let Err(e) = store::save_collection_meta(&ws.collection.root_dir, &CollectionMeta::of(&ws.collection)) {
-                errors.push(e.0);
+            match store::save_collection_meta(&ws.collection.root_dir, &CollectionMeta::of(&ws.collection)) {
+                Ok(()) => {
+                    ws.meta_save_at = None;
+                    ws.meta_save_failed = false;
+                }
+                Err(e) => {
+                    ws.meta_save_at = Some(now + SAVE_RETRY);
+                    if !std::mem::replace(&mut ws.meta_save_failed, true) {
+                        errors.push(e.0);
+                    }
+                }
             }
         }
         if ws.env_save_at.is_some_and(|t| t <= now) {
-            ws.env_save_at = None;
-            for env in &ws.environments {
-                if let Err(e) = store::save_environment(env) {
-                    errors.push(e.0);
+            let failed: Vec<String> = ws.environments.iter().filter_map(|env| store::save_environment(env).err()).map(|e| e.0).collect();
+            if failed.is_empty() {
+                ws.env_save_at = None;
+                ws.env_save_failed = false;
+            } else {
+                ws.env_save_at = Some(now + SAVE_RETRY);
+                if !std::mem::replace(&mut ws.env_save_failed, true) {
+                    errors.extend(failed);
                 }
             }
         }
@@ -631,14 +651,7 @@ impl App {
         .ok();
 
         self.remember_tabs();
-        if let Some(old) = self.ws.take() {
-            for handle in old.sending.values() {
-                handle.abort();
-            }
-            if let Some(abort) = old.run.as_ref().and_then(|r| r.abort.as_ref()) {
-                abort.abort();
-            }
-        }
+        self.drop_workspace();
         self.ws = Some(Workspace {
             collection,
             environments,
@@ -655,7 +668,8 @@ impl App {
             ui: WorkspaceUi::default(),
             meta_save_at: None,
             env_save_at: None,
-            forwarded: HashMap::new(),
+            meta_save_failed: false,
+            env_save_failed: false,
         });
         self.modal = None;
 
@@ -667,6 +681,18 @@ impl App {
             && let Some(active) = saved.active.filter(|a| ws.tabs.contains(a)) {
                 ws.active = Some(active);
             }
+    }
+
+    /// Lets go of the open collection, stopping its sends and its run.
+    fn drop_workspace(&mut self) {
+        if let Some(old) = self.ws.take() {
+            for sending in old.sending.values() {
+                sending.handle.abort();
+            }
+            if let Some(abort) = old.run.as_ref().and_then(|r| r.abort.as_ref()) {
+                abort.abort();
+            }
+        }
     }
 
     /// Records the open tabs of the current collection in the preferences.
@@ -694,9 +720,18 @@ impl App {
         Some(beside.unwrap_or_else(|| ws.root().to_path_buf()))
     }
 
+    /// What would be lost now: unsaved requests, and settings whose
+    /// autosave is failing.
     pub fn dirty_names(&self) -> Vec<String> {
         let Some(ws) = self.ws.as_ref() else { return Vec::new() };
-        ws.tabs.iter().filter(|id| ws.is_dirty(id)).filter_map(|id| ws.drafts.get(id).map(|d| d.name.clone())).collect()
+        let mut names: Vec<String> = ws.tabs.iter().filter(|id| ws.is_dirty(id)).filter_map(|id| ws.drafts.get(id).map(|d| d.name.clone())).collect();
+        if ws.meta_save_failed {
+            names.push("Collection settings".into());
+        }
+        if ws.env_save_failed {
+            names.push("Environments".into());
+        }
+        names
     }
 
     /// Re-reads the tree from disk, keeping open tabs and unsaved edits. A
@@ -732,9 +767,14 @@ impl App {
                 };
                 drafts.insert(id.clone(), draft);
                 saved.insert(id.clone(), fresh.clone());
+            } else if ws.is_dirty(id) {
+                // Deleted underneath us (a branch switch, an editor): unsaved
+                // work stays open, and saving writes the file back.
+                drafts.insert(id.clone(), ws.drafts[id].clone());
+                saved.insert(id.clone(), ws.saved[id].clone());
             }
         }
-        ws.tabs.retain(|id| id == RUNNER_TAB || on_disk.contains_key(id));
+        ws.tabs.retain(|id| id == RUNNER_TAB || drafts.contains_key(id));
         if ws.active.as_ref().is_some_and(|a| !ws.tabs.contains(a)) {
             ws.active = ws.tabs.last().cloned();
         }
@@ -769,6 +809,7 @@ impl App {
     pub fn apply(&mut self, action: Action) {
         // Leaving the collection drops its drafts, so ask first.
         if matches!(action, Action::LoadWorkspace(_) | Action::CreateCollection(_) | Action::ImportPostman | Action::CloseWorkspace) {
+            self.flush_now();
             let names = self.dirty_names();
             if !names.is_empty() {
                 self.modal = Some(Modal::Leave { names, then: Box::new(action) });
@@ -819,7 +860,7 @@ impl App {
             Action::CloseWorkspace => {
                 self.flush_now();
                 self.remember_tabs();
-                self.ws = None;
+                self.drop_workspace();
                 self.app_state.active_dir = None;
                 self.persist_state();
             }
@@ -890,6 +931,12 @@ impl App {
             Action::Quit { save } => {
                 if save {
                     self.apply(Action::SaveAll);
+                    self.flush_now();
+                    // The errors are on screen; closing now would lose the rest.
+                    if !self.dirty_names().is_empty() {
+                        self.toast(ToastKind::Error, "Not quitting: some changes couldn't be saved", "");
+                        return;
+                    }
                 }
                 self.quit_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1041,8 +1088,9 @@ impl App {
             }
             Action::Cancel(id) => {
                 if let Some(ws) = self.ws.as_mut()
-                    && let Some(handle) = ws.sending.remove(&id) {
-                        handle.abort();
+                    && let Some(sending) = ws.sending.remove(&id) {
+                        sending.handle.abort();
+                        ws.ui.send_started.remove(&id);
                         let name = ws.drafts.get(&id).map(|r| r.name.clone()).unwrap_or_default();
                         ws.results.insert(
                             id.clone(),
@@ -1336,6 +1384,8 @@ impl App {
     }
 
     fn send(&mut self, id: &str) {
+        self.next_token += 1;
+        let token = self.next_token;
         let settings = self.app_state.settings.clone();
         let engine = self.engine.clone();
         let tx = self.tx.clone();
@@ -1348,17 +1398,16 @@ impl App {
         let collection = ws.collection.clone();
         let mut scopes = ws.scopes();
         let root = ws.root().to_path_buf();
-        let request_id = id.to_string();
 
         let handle = self.rt.spawn(async move {
             let before = scopes.runtime.clone();
             let info = ScriptInfo { request_name: request.name.clone(), request_id: request.id.clone(), iteration: 0, iteration_count: 1 };
             let outcome = runner::run_request(&engine, &request, &collection, &mut scopes, &settings, info).await;
             let changes = runtime_changes(&before, &scopes.runtime);
-            let _ = tx.send(Msg::Sent { root, id: request_id, result: Box::new(outcome.result), changes });
+            let _ = tx.send(Msg::Sent { root, token, result: Box::new(outcome.result), changes });
             ctx.request_repaint();
         });
-        ws.sending.insert(id.to_string(), handle.abort_handle());
+        ws.sending.insert(id.to_string(), Sending { token, handle: handle.abort_handle() });
         ws.ui.send_started.insert(id.to_string(), Instant::now());
         ws.ui.resp_tab = if ws.ui.resp_tab == RespTab::Sent { RespTab::Body } else { ws.ui.resp_tab };
     }
@@ -1418,6 +1467,7 @@ impl App {
             finished: None,
             selected: None,
             stopped: false,
+            renamed: HashMap::new(),
         });
         if !ws.tabs.iter().any(|t| t == RUNNER_TAB) {
             ws.tabs.push(RUNNER_TAB.into());

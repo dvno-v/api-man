@@ -315,6 +315,7 @@ fn runner_and_errors() {
         finished: Some(std::time::Instant::now()),
         selected: Some(2),
         stopped: false,
+        renamed: Default::default(),
     });
     ws.tabs.push(crate::app::RUNNER_TAB.into());
     ws.active = Some(crate::app::RUNNER_TAB.into());
