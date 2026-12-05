@@ -41,6 +41,7 @@ fn harness(root: &Path) -> Harness<'static, App> {
     app.load_workspace(root.to_path_buf());
     let mut h = Harness::builder()
         .with_size(vec2(1440.0, 900.0))
+        .with_pixels_per_point(1.1)
         .with_context_setup(crate::theme::install)
         .build_ui_state(
             |ui, app: &mut App| {
@@ -57,6 +58,40 @@ fn harness(root: &Path) -> Harness<'static, App> {
 
 fn step(h: &mut Harness<'_, App>) {
     h.run_steps(3);
+}
+
+/// Clicks the way a mouse does: move, press, and release, each in its own
+/// frame. `Node::click` presses and releases within one frame, which no
+/// real mouse does, and that hid a button that vanished between the two.
+fn press_release(h: &mut Harness<'_, App>, at: egui::Pos2, button: egui::PointerButton) {
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+}
+
+fn click(h: &mut Harness<'_, App>, role: Role, label: &str) {
+    let at = h.get_by_role_and_label(role, label).rect().center();
+    press_release(h, at, egui::PointerButton::Primary);
+}
+
+fn click_label(h: &mut Harness<'_, App>, label: &str) {
+    let at = h.get_by_label(label).rect().center();
+    press_release(h, at, egui::PointerButton::Primary);
+}
+
+fn right_click(h: &mut Harness<'_, App>, role: Role, label: &str) {
+    let at = h.get_by_role_and_label(role, label).rect().center();
+    press_release(h, at, egui::PointerButton::Secondary);
+}
+
+fn hover(h: &mut Harness<'_, App>, role: Role, label: &str) {
+    let at = h.get_by_role_and_label(role, label).rect().center();
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(2);
 }
 
 fn id_of(h: &Harness<'_, App>, name: &str) -> String {
@@ -88,19 +123,19 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
     let me = id_of(&h, "Who am I");
 
     // Clicking a request in the tree opens it in a tab.
-    h.get_by_role_and_label(Role::TreeItem, "Login").click();
+    click(&mut h, Role::TreeItem, "Login");
     step(&mut h);
     assert_eq!(h.state().ws.as_ref().unwrap().active.as_deref(), Some(login.as_str()));
 
     // The Send button sends; the script stores the token for the session.
-    h.get_by_role_and_label(Role::Button, "Send").click();
+    click(&mut h, Role::Button, "Send");
     step(&mut h);
     wait_for(&mut h, "login", |a| a.ws.as_ref().unwrap().results.contains_key(&login));
     assert_eq!(h.state().ws.as_ref().unwrap().runtime.get("token").map(String::as_str), Some("abc123"));
     assert_eq!(h.state().ws.as_ref().unwrap().results[&login].response.as_ref().unwrap().status, 200);
 
     // Ctrl+Enter sends the active request.
-    h.get_by_role_and_label(Role::TreeItem, "Who am I").click();
+    click(&mut h, Role::TreeItem, "Who am I");
     step(&mut h);
     h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
     step(&mut h);
@@ -108,7 +143,7 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
     assert_eq!(h.state().ws.as_ref().unwrap().results[&me].response.as_ref().unwrap().status, 200);
 
     // Two tabs are open; the tab strip switches between them.
-    h.get_by_role_and_label(Role::Tab, "Login").click();
+    click(&mut h, Role::Tab, "Login");
     step(&mut h);
     assert_eq!(h.state().ws.as_ref().unwrap().active.as_deref(), Some(login.as_str()));
 }
@@ -118,7 +153,7 @@ fn typing_edits_the_url_params_and_method() {
     let fx = fixture("http://localhost:1");
     let mut h = harness(&fx.root);
     let me = id_of(&h, "Who am I");
-    h.get_by_role_and_label(Role::TreeItem, "Who am I").click();
+    click(&mut h, Role::TreeItem, "Who am I");
     step(&mut h);
 
     // Typing in the URL edits the draft and marks the tab unsaved.
@@ -144,16 +179,16 @@ fn typing_edits_the_url_params_and_method() {
     assert_eq!(params[1].name, "query");
 
     // The method picker changes the method.
-    h.get_by_role_and_label(Role::ComboBox, "Method GET").click();
+    click(&mut h, Role::ComboBox, "Method GET");
     step(&mut h);
-    h.get_by_label("PATCH").click();
+    click_label(&mut h, "PATCH");
     step(&mut h);
     assert_eq!(h.state().ws.as_ref().unwrap().drafts[&me].method, HttpMethod::Patch);
 
     // The Body tab's type buttons switch the body type.
-    h.get_by_role_and_label(Role::Tab, "Body").click();
+    click(&mut h, Role::Tab, "Body");
     step(&mut h);
-    h.get_by_role_and_label(Role::RadioButton, "JSON").click();
+    click(&mut h, Role::RadioButton, "JSON");
     step(&mut h);
     assert_eq!(h.state().ws.as_ref().unwrap().drafts[&me].body.kind, BodyType::Json);
 
@@ -191,19 +226,21 @@ fn palette_dialogs_and_context_menu() {
     assert!(h.state().modal.is_none());
 
     // The environment menu switches environments.
-    h.get_by_role_and_label(Role::ComboBox, &format!("{}  Local", crate::widgets::icon::GLOBE_SIMPLE)).click();
+    let env_menu = format!("{}  Local", crate::widgets::icon::GLOBE_SIMPLE);
+    click(&mut h, Role::ComboBox, &env_menu);
     step(&mut h);
-    h.get_by_label("No environment").click();
+    click_label(&mut h, "No environment");
     step(&mut h);
     assert_eq!(h.state().ws.as_ref().unwrap().active_env, "");
 
     // Right-click → Delete → confirm removes the file and the tab.
-    h.get_by_role_and_label(Role::TreeItem, "Who am I").click_secondary();
+    right_click(&mut h, Role::TreeItem, "Who am I");
     step(&mut h);
-    h.get(by().label_contains("Delete").role(Role::Button)).click();
+    let at = h.get(by().label_contains("Delete").role(Role::Button)).rect().center();
+    press_release(&mut h, at, egui::PointerButton::Primary);
     step(&mut h);
     assert!(matches!(h.state().modal, Some(crate::app::Modal::Confirm { .. })));
-    h.get_by_role_and_label(Role::Button, "Delete").click();
+    click(&mut h, Role::Button, "Delete");
     step(&mut h);
     assert!(!Path::new(&me).exists());
     assert!(!h.state().ws.as_ref().unwrap().tabs.contains(&me));
@@ -217,7 +254,7 @@ fn palette_new_request_makes_a_new_one_even_beside_a_default_named_request() {
     let mut h = harness(&root);
     // The + button's default name is "New Request", which the palette used to
     // pick over the "New request" command, reopening the current request.
-    h.get_by_role_and_label(Role::Button, "New request (Ctrl+N)").click();
+    click(&mut h, Role::Button, "New request (Ctrl+N)");
     step(&mut h);
     h.key_press(Key::Enter);
     step(&mut h);
@@ -239,4 +276,70 @@ fn palette_new_request_makes_a_new_one_even_beside_a_default_named_request() {
         assert_ne!(active, first, "{query:?}");
         assert_eq!(ws.drafts[&active].name, format!("Made {n}"));
     }
+}
+
+
+
+#[test]
+fn every_plus_and_folder_button_works_with_a_real_click() {
+    let fx = fixture("http://localhost:1");
+    let users = store::create_folder(&fx.root, "Users").unwrap();
+    store::create_request(&users, "List users").unwrap();
+    let mut h = harness(&fx.root);
+    h.state_mut().refresh();
+    step(&mut h);
+    let prompt = |h: &Harness<'_, App>| match &h.state().modal {
+        Some(crate::app::Modal::Prompt { title, .. }) => title.clone(),
+        Some(crate::app::Modal::RunSetup { .. }) => "Run".into(),
+        Some(_) => "other".into(),
+        None => "none".into(),
+    };
+    let count = |h: &Harness<'_, App>| h.state().ws.as_ref().unwrap().collection.requests().len();
+
+    // The sidebar's + , then the dialog's Create button.
+    click(&mut h, Role::Button, "New request (Ctrl+N)");
+    assert_eq!(prompt(&h), "New request");
+    h.event(egui::Event::Text("From header".into()));
+    step(&mut h);
+    click(&mut h, Role::Button, "Create");
+    assert_eq!(prompt(&h), "none");
+    assert_eq!(count(&h), 4);
+    let active = h.state().ws.as_ref().unwrap().active.clone().unwrap();
+    assert_eq!(h.state().ws.as_ref().unwrap().drafts[&active].name, "From header");
+
+    // A folder's hover + creates inside that folder.
+    hover(&mut h, Role::TreeItem, "Users");
+    click(&mut h, Role::Button, "New request here");
+    assert_eq!(prompt(&h), "New request", "the folder's + opens the dialog");
+    h.key_press(Key::Enter);
+    step(&mut h);
+    let active = h.state().ws.as_ref().unwrap().active.clone().unwrap();
+    assert!(active.starts_with(users.to_str().unwrap()), "{active}");
+    assert_eq!(count(&h), 5);
+
+    // The folder's run button, and the folder row itself.
+    hover(&mut h, Role::TreeItem, "Users");
+    click(&mut h, Role::Button, "Run folder");
+    assert_eq!(prompt(&h), "Run");
+    h.key_press(Key::Escape);
+    step(&mut h);
+    let folder_id = users.to_string_lossy().into_owned();
+    click(&mut h, Role::TreeItem, "Users");
+    assert!(h.state().ws.as_ref().unwrap().ui.collapsed.contains(&folder_id), "clicking the row collapses it");
+    click(&mut h, Role::TreeItem, "Users");
+    assert!(!h.state().ws.as_ref().unwrap().ui.collapsed.contains(&folder_id));
+
+    // The folder button in the header, and the empty-tab screen's button.
+    click(&mut h, Role::Button, "New folder");
+    assert_eq!(prompt(&h), "New folder");
+    click(&mut h, Role::Button, "Cancel");
+    assert_eq!(prompt(&h), "none");
+    for _ in 0..6 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::W);
+        step(&mut h);
+    }
+    assert!(h.state().ws.as_ref().unwrap().tabs.is_empty());
+    let at = h.get_all_by_role_and_label(Role::Button, "New request").last().unwrap().rect().center();
+    press_release(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(prompt(&h), "New request");
 }

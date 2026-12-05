@@ -245,7 +245,7 @@ impl TreeCx<'_> {
         let row = Rect::from_min_max(Pos2::new(rect.left() + 6.0, rect.top()), Pos2::new(rect.right() - 6.0, rect.bottom()));
         if active {
             ui.painter().rect_filled(row, CornerRadius::same(6), p.accent_soft);
-        } else if response.hovered() || response.context_menu_opened() {
+        } else if ui.rect_contains_pointer(rect) || response.context_menu_opened() {
             ui.painter().rect_filled(row, CornerRadius::same(6), p.hover);
         }
         // Indent guides, faint, one per level.
@@ -264,7 +264,11 @@ impl TreeCx<'_> {
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, !collapsed, &f.name));
         let x = rect.left() + 14.0 + depth as f32 * 14.0;
         let cy = rect.center().y;
-        let hovered = response.hovered();
+        // Where the pointer is, not `hovered()`: pressing one of the buttons
+        // below takes the hover from the row, and if that hid the buttons,
+        // the release would land on nothing and the click would be lost.
+        let dragging = egui::DragAndDrop::has_payload_of_type::<DragRequest>(ui.ctx());
+        let hovered = ui.rect_contains_pointer(rect) && !dragging;
         ui.painter().text(Pos2::new(x, cy), Align2::LEFT_CENTER, if collapsed { icon::CARET_RIGHT } else { icon::CARET_DOWN }, theme::ui_font(11.0), p.text_faint);
         let glyph = if collapsed { icon::FOLDER_SIMPLE } else { icon::FOLDER_OPEN };
         ui.painter().text(Pos2::new(x + 15.0, cy), Align2::LEFT_CENTER, glyph, theme::ui_font(15.0), p.text_dim);
