@@ -508,3 +508,22 @@ fn the_cached_snippet_follows_the_request_and_variables() {
     assert!(code(&app, SnippetLang::Curl).contains("http://two.test/b"), "a variable change rebuilds it");
     assert!(code(&app, SnippetLang::PythonRequests).contains("requests"), "so does the language");
 }
+
+#[test]
+fn editing_one_environment_leaves_the_other_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("envs");
+    store::init_collection(&root, "E").unwrap();
+    let hand = "# kept by hand\nname: Staging\nvalues:\n  base_url: \"https://staging\"   # comment\n";
+    std::fs::write(root.join("environments/staging.yaml"), hand).unwrap();
+    let mut app = setup(&root, "http://localhost");
+    {
+        let ws = app.ws.as_mut().unwrap();
+        let local = ws.environments.iter_mut().find(|e| e.name == "Local").unwrap();
+        local.values.push(KeyValue::new("added", "1"));
+        ws.env_save_at = Some(Instant::now() - Duration::from_secs(1));
+    }
+    app.flush_debounced();
+    assert!(std::fs::read_to_string(root.join("environments/local.yaml")).unwrap().contains("added"));
+    assert_eq!(std::fs::read_to_string(root.join("environments/staging.yaml")).unwrap(), hand, "untouched");
+}

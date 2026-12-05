@@ -37,6 +37,7 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
         ui.add_space(10.0);
         url_bar(app, ui, id, &lookup, &p);
         file_gone(app, ui, id, &p);
+        unreadable(app, ui, id, &p);
         missing_vars(app, ui, id, &lookup, &p);
     });
     ui.add_space(6.0);
@@ -326,6 +327,29 @@ fn referenced(request: &RequestNode) -> Vec<String> {
         }
     }
     names
+}
+
+/// For a request whose file couldn't be read: it can't be saved over.
+fn unreadable(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
+    let Some(err) = app.ws.as_ref().and_then(|ws| ws.drafts.get(id)).and_then(|d| d.unreadable.clone()) else { return };
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(p.rose_soft)
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icon::WARNING).color(p.rose));
+                ui.label(
+                    RichText::new(format!(
+                        "api-man couldn't read this file, so it won't save over it: {err}. Fix it in a text editor (a merge conflict?); it reloads by itself."
+                    ))
+                    .color(p.text)
+                    .size(12.5),
+                );
+            });
+        });
 }
 
 /// For an unsaved request whose file was deleted or moved outside the app.

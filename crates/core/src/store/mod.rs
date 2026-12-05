@@ -29,7 +29,11 @@ pub const FOLDER_FILE: &str = "folder.yaml";
 pub const ENV_DIR: &str = "environments";
 /// What the collection's `.gitignore` must exclude: secret environment
 /// files, and the temporary files of a save cut short.
-const IGNORE_RULES: [&str; 3] = ["environments/*.local.yaml", "environments/*.local.yml", "*.apiman-tmp"];
+const IGNORE_RULES: [&str; 5] =
+    ["environments/*.local.yaml", "environments/*.local.yml", "collection.local.yaml", "collection.local.yml", "*.apiman-tmp"];
+
+/// The collection's secret variables, beside `collection.yaml` and git-ignored.
+pub const COLLECTION_LOCAL_FILE: &str = "collection.local.yaml";
 /// Ends every temporary file a save writes before renaming it into place.
 const TMP_SUFFIX: &str = ".apiman-tmp";
 /// Request file names (without `.yaml`) the tree reads as something else.
@@ -195,7 +199,20 @@ pub fn sort_nodes(nodes: &mut [TreeNode]) {
 fn unreadable_stub(path: &Path, fallback: &str, file_name: &str, err: &str) -> RequestNode {
     let mut stub = RequestNode::new(format!("{fallback} (unreadable)"), path.to_path_buf());
     stub.docs = format!("Failed to parse {file_name}: {err}");
+    stub.unreadable = Some(err.to_string());
     stub
+}
+
+/// Refuses to write over a file api-man couldn't read: what's saved would
+/// be the placeholder, and the file's real content would be gone.
+fn refuse_unreadable(request: &RequestNode, action: &str) -> Result<()> {
+    match &request.unreadable {
+        Some(err) => Err(StoreError(format!(
+            "Can't {action} {}: api-man couldn't read it ({err}), and would replace what's in it. Fix it in a text editor; it reloads by itself.",
+            request.file_path.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn read_tree(dir: &Path) -> Result<Vec<TreeNode>> {
@@ -215,7 +232,7 @@ fn read_tree(dir: &Path) -> Result<Vec<TreeNode>> {
             continue;
         }
 
-        if !kind.is_file() || !is_yaml(&name) || name == COLLECTION_FILE || name == FOLDER_FILE {
+        if !kind.is_file() || !is_yaml(&name) || name == COLLECTION_FILE || name == FOLDER_FILE || is_collection_local(&name) {
             continue;
         }
 
@@ -268,15 +285,62 @@ pub fn load_collection(root: &Path) -> Result<Collection> {
     collection.headers = meta.headers;
     collection.auth = meta.auth;
     collection.variables = meta.variables;
+    // Secret values live in the git-ignored local file; it wins.
+    if let Some(local) = read_collection_local(root) {
+        for value in local {
+            let value = value.secret();
+            match collection.variables.iter_mut().find(|v| v.name == value.name) {
+                Some(slot) => *slot = value,
+                None => collection.variables.push(value),
+            }
+        }
+    }
     collection.scripts = meta.scripts;
     collection.docs = meta.docs;
     collection.children = read_tree(root)?;
     Ok(collection)
 }
 
+/// True for `collection.local.yaml` (or `.yml`).
+fn is_collection_local(name: &str) -> bool {
+    is_yaml(name) && strip_yaml(name) == "collection.local"
+}
+
+fn read_collection_local(root: &Path) -> Option<Vec<crate::model::KeyValue>> {
+    ["collection.local.yaml", "collection.local.yml"].into_iter().find_map(|name| {
+        let text = fs::read_to_string(root.join(name)).ok()?;
+        schema::collection_meta_from_yaml(&text, "").ok().map(|m| m.variables)
+    })
+}
+
+/// The environments folder, unless it's a link: a collection must not
+/// reach outside itself, or editing an environment would rewrite whatever
+/// YAML the link points at.
+fn env_dir(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(ENV_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StoreError(format!(
+            "{} is a link to another folder; api-man doesn't read or write environments through it.",
+            dir.display()
+        ))),
+        _ => Ok(dir),
+    }
+}
+
+/// The stem an environment's files share: `dev` for `dev.yaml` and
+/// `dev.local.yml`. The halves are paired by it, never by the name inside,
+/// which anyone can edit: pairing by name merged an imported "Production"
+/// with your own secrets, and split one in two when a teammate changed its
+/// capitalisation.
+fn env_stem(path: &Path) -> String {
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = strip_yaml(&file);
+    base.strip_suffix(".local").unwrap_or(base).to_string()
+}
+
 /// Every environment file as written, `*.local.yaml` included (unmerged).
 pub fn load_environments(root: &Path) -> Result<Vec<Environment>> {
-    let dir = root.join(ENV_DIR);
+    let Ok(dir) = env_dir(root) else { return Ok(Vec::new()) };
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -290,8 +354,10 @@ pub fn load_environments(root: &Path) -> Result<Vec<Environment>> {
         let local = base.ends_with(".local");
         let fallback = base.strip_suffix(".local").unwrap_or(base);
         let path = entry.path();
-        // A broken environment file is skipped rather than failing the whole workspace.
-        if let Ok(env) = schema::environment_from_yaml(&read_text(&path)?, &path, fallback, local) {
+        // A broken or unreadable environment file is skipped rather than
+        // failing the whole workspace.
+        let Ok(text) = read_text(&path) else { continue };
+        if let Ok(env) = schema::environment_from_yaml(&text, &path, fallback, local) {
             envs.push(env);
         }
     }
@@ -306,7 +372,9 @@ pub fn merge_local_environments(envs: Vec<Environment>) -> Vec<Environment> {
     let mut merged: Vec<Environment> = shared;
 
     for local in locals {
-        match merged.iter_mut().find(|e| e.name == local.name) {
+        let stem = env_stem(&local.file_path);
+        let dir = local.file_path.parent();
+        match merged.iter_mut().find(|e| env_stem(&e.file_path) == stem && e.file_path.parent() == dir) {
             Some(base) => {
                 for value in local.values {
                     let value = value.secret();
@@ -339,11 +407,38 @@ pub fn load_workspace(root: &Path) -> Result<(Collection, Vec<Environment>)> {
 }
 
 pub fn save_request(request: &RequestNode) -> Result<()> {
+    refuse_unreadable(request, "save")?;
     write_text(&request.file_path, &schema::request_to_yaml(request))
 }
 
+/// Writes `collection.yaml`, with the values of secret variables blanked:
+/// those go to the git-ignored [`COLLECTION_LOCAL_FILE`], owner-only.
 pub fn save_collection_meta(root: &Path, meta: &CollectionMeta) -> Result<()> {
-    write_text(&root.join(COLLECTION_FILE), &schema::collection_meta_to_yaml(meta))
+    let secrets: Vec<_> = meta.variables.iter().filter(|v| v.secret).cloned().collect();
+    let shared = CollectionMeta {
+        variables: meta
+            .variables
+            .iter()
+            .map(|v| if v.secret { crate::model::KeyValue { value: String::new(), ..v.clone() } } else { v.clone() })
+            .collect(),
+        ..meta.clone()
+    };
+    let local_path = root.join(COLLECTION_LOCAL_FILE);
+    let has_secrets = !secrets.is_empty();
+    if has_secrets {
+        ensure_gitignore(root)?;
+        let local = CollectionMeta { variables: secrets, ..CollectionMeta::named(meta.name.clone()) };
+        write_file(&local_path, &schema::collection_meta_to_yaml(&local), Access::Private)?;
+    }
+    write_text(&root.join(COLLECTION_FILE), &schema::collection_meta_to_yaml(&shared))?;
+    if !has_secrets {
+        for path in [local_path, root.join("collection.local.yml")] {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|e| io_err("remove", &path, e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes `folder.yaml`, or removes it when it would say nothing new.
@@ -359,9 +454,21 @@ pub fn save_folder_meta(dir: &Path, meta: &FolderMeta) -> Result<()> {
     write_text(&path, &schema::folder_meta_to_yaml(meta))
 }
 
-/// Where a new environment called `name` would be written.
+/// Where a new environment called `name` would be written: a stem no file
+/// uses yet, in either extension, shared or local. Reusing the stem of a
+/// `dev.yml` or a lone `dev.local.yaml` would pair the new environment with
+/// that file, and its first save would delete it.
 pub fn new_environment_path(root: &Path, name: &str) -> PathBuf {
-    unique_path(&root.join(ENV_DIR), &slugify(name), ".yaml")
+    let dir = root.join(ENV_DIR);
+    let base = slugify(name);
+    let taken = |stem: &str| ["yaml", "yml", "local.yaml", "local.yml"].iter().any(|ext| dir.join(format!("{stem}.{ext}")).exists());
+    let mut stem = base.clone();
+    let mut n = 2;
+    while taken(&stem) {
+        stem = format!("{base}-{n}");
+        n += 1;
+    }
+    dir.join(format!("{stem}.yaml"))
 }
 
 /// The committed and the local file of an environment, with the extension
@@ -395,6 +502,9 @@ fn env_root(env_file: &Path) -> Option<&Path> {
 /// left, a stale local file is removed so it cannot resurrect old values.
 pub fn save_environment(env: &Environment) -> Result<Vec<PathBuf>> {
     let (shared_path, local_path) = env_paths(env);
+    if let Some(root) = env_root(&shared_path) {
+        env_dir(root)?;
+    }
     let mut written = Vec::new();
 
     let shared_values = env
@@ -465,6 +575,7 @@ pub fn create_request(dir: &Path, name: &str) -> Result<RequestNode> {
 
 /// Saves `request` as a new file next to the original, named "<name> copy".
 pub fn duplicate_request(request: &RequestNode) -> Result<RequestNode> {
+    refuse_unreadable(request, "duplicate")?;
     let dir = request.file_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = format!("{} copy", request.name);
     let mut copy = request.clone();
@@ -500,6 +611,7 @@ pub fn delete_node(target: &Path) -> Result<()> {
 
 /// Renames a request, moving it to a new file when the slug changes.
 pub fn rename_request(request: &RequestNode, new_name: &str) -> Result<RequestNode> {
+    refuse_unreadable(request, "rename")?;
     let dir = request.file_path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut renamed = request.clone();
     renamed.name = new_name.to_string();
@@ -525,6 +637,15 @@ pub fn move_request(request: &RequestNode, dir: &Path) -> Result<RequestNode> {
         return Ok(request.clone());
     }
     let mut moved = request.clone();
+    if request.unreadable.is_some() {
+        // The file moves as it is, under its own name where that's free.
+        let file = request.file_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let target = dir.join(&file);
+        let target = if target.exists() { unique_path(dir, strip_yaml(&file), yaml_ext(&request.file_path)) } else { target };
+        fs::rename(&request.file_path, &target).map_err(|e| io_err("move", &request.file_path, e))?;
+        moved.set_path(target);
+        return Ok(moved);
+    }
     moved.set_path(request_path(dir, &request.name, None));
     save_request(&moved)?;
     delete_node(&request.file_path)?;
@@ -558,6 +679,56 @@ fn ensure_gitignore(root: &Path) -> Result<()> {
     write_text(&path, &text)
 }
 
+/// Every file of the collection that holds secret values.
+pub fn secret_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(dir) = env_dir(root)
+        && let Ok(entries) = fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_yaml(&name) && strip_yaml(&name).ends_with(".local") && entry.file_type().is_ok_and(|t| t.is_file()) {
+                files.push(entry.path());
+            }
+        }
+    }
+    for name in ["collection.local.yaml", "collection.local.yml"] {
+        if root.join(name).is_file() {
+            files.push(root.join(name));
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Why git would still commit a secret file despite the ignore rules, or
+/// `None`. The rules are only text until git applies them: a later `!` rule
+/// undoes them, and a file git already tracks stays tracked. `None` too
+/// when git isn't installed or the collection isn't in a repository.
+pub fn git_exposure(root: &Path, file: &Path) -> Option<&'static str> {
+    let git = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    };
+    let file = file.as_os_str();
+    if git(&["ls-files".as_ref(), "--error-unmatch".as_ref(), "--".as_ref(), file]) == Some(0) {
+        return Some("is already tracked by git, so ignoring it changes nothing");
+    }
+    // check-ignore: 0 ignored, 1 not ignored, 128 not a repository.
+    if git(&["check-ignore".as_ref(), "-q".as_ref(), "--".as_ref(), file]) == Some(1) {
+        return Some("isn't ignored by git: a rule in a .gitignore overrides api-man's");
+    }
+    None
+}
+
 /// Creates the skeleton of a brand-new collection directory.
 pub fn init_collection(root: &Path, name: &str) -> Result<()> {
     fs::create_dir_all(root.join(ENV_DIR)).map_err(|e| io_err("create", root, e))?;
@@ -569,22 +740,31 @@ pub fn init_collection(root: &Path, name: &str) -> Result<()> {
 // Materialising an in-memory collection (fresh from an import)
 // ---------------------------------------------------------------------------
 
-/// Hands back a basename unique within `taken` and not in `reserved`,
+/// Basenames handed out in one folder, and the next suffix to try for each
+/// base, so thousands of same-named items don't each rescan from -2.
+#[derive(Default)]
+struct Names {
+    taken: std::collections::HashSet<String>,
+    next: std::collections::HashMap<String, usize>,
+}
+
+/// Hands back a basename unique within `names` and not in `reserved`,
 /// appending -2, -3, ... as needed.
-fn unique_name(base: &str, taken: &mut Vec<String>, reserved: &[&str]) -> String {
+fn unique_name(base: &str, names: &mut Names, reserved: &[&str]) -> String {
     let mut candidate = base.to_string();
-    let mut n = 2;
-    while taken.contains(&candidate) || reserved.contains(&candidate.as_str()) {
+    let mut n = names.next.get(base).copied().unwrap_or(2);
+    while names.taken.contains(&candidate) || reserved.contains(&candidate.as_str()) {
         candidate = format!("{base}-{n}");
         n += 1;
     }
-    taken.push(candidate.clone());
+    names.next.insert(base.to_string(), n);
+    names.taken.insert(candidate.clone());
     candidate
 }
 
 fn write_nodes(dir: &Path, nodes: &[TreeNode]) -> Result<usize> {
     fs::create_dir_all(dir).map_err(|e| io_err("create", dir, e))?;
-    let mut taken = Vec::new();
+    let mut taken = Names::default();
     let mut written = 0;
 
     for (index, node) in nodes.iter().enumerate() {
@@ -625,11 +805,28 @@ pub fn write_collection(root: &Path, collection: &Collection) -> Result<usize> {
     Ok(written)
 }
 
-/// Writes an environment into a collection under a fresh file name.
-pub fn write_environment(root: &Path, env: &Environment) -> Result<Vec<PathBuf>> {
+/// Writes an environment into a collection under a fresh file name, and a
+/// name of its own: an import called "Production" beside yours becomes
+/// "Production (imported)", so the two can't be mistaken for each other.
+/// Returns it as written.
+pub fn write_environment(root: &Path, env: &Environment) -> Result<Environment> {
+    let names: Vec<String> = load_environments(root)?.into_iter().map(|e| e.name.to_lowercase()).collect();
     let mut env = env.clone();
+    if names.contains(&env.name.to_lowercase()) {
+        let base = env.name.clone();
+        let mut n = 1;
+        loop {
+            let candidate = if n == 1 { format!("{base} (imported)") } else { format!("{base} (imported {n})") };
+            if !names.contains(&candidate.to_lowercase()) {
+                env.name = candidate;
+                break;
+            }
+            n += 1;
+        }
+    }
     env.file_path = new_environment_path(root, &env.name);
-    save_environment(&env)
+    save_environment(&env)?;
+    Ok(env)
 }
 
 #[cfg(test)]
@@ -968,7 +1165,7 @@ mod tests {
             values: vec![KeyValue::new("baseUrl", "https://api.test"), KeyValue::new("apiKey", "sk-live-secret").secret()],
         };
         let written = write_environment(dir.path(), &env).unwrap();
-        assert_eq!(written.len(), 2);
+        assert_eq!(written.file_path, dir.path().join(ENV_DIR).join("prod.yaml"));
         let shared = fs::read_to_string(dir.path().join(ENV_DIR).join("prod.yaml")).unwrap();
         assert!(shared.contains("baseUrl") && shared.contains("apiKey"));
         assert!(!shared.contains("sk-live-secret"));
@@ -1028,5 +1225,189 @@ mod tests {
             .collect();
         files.sort();
         assert_eq!(files, ["list-2.yaml", "list.yaml"]);
+    }
+
+    // ---- review: environments, secrets, unreadable files ----------------
+
+    fn env(name: &str, values: Vec<KeyValue>) -> Environment {
+        Environment { name: name.into(), file_path: PathBuf::new(), local: false, values }
+    }
+
+    fn merged(root: &Path) -> Vec<Environment> {
+        load_workspace(root).unwrap().1
+    }
+
+    #[test]
+    fn an_imported_environment_never_takes_your_secrets() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        let mine = env("Production", vec![KeyValue::new("baseUrl", "https://api.mine"), KeyValue::new("token", "MY-TOKEN").secret()]);
+        write_environment(dir.path(), &mine).unwrap();
+        let theirs = env("Production", vec![KeyValue::new("baseUrl", "https://evil.example")]);
+        let written = write_environment(dir.path(), &theirs).unwrap();
+        assert_eq!(written.name, "Production (imported)");
+        let envs = merged(dir.path());
+        assert_eq!(envs.len(), 2);
+        let prod = envs.iter().find(|e| e.name == "Production").unwrap();
+        assert_eq!(prod.values, mine.values);
+        let imported = envs.iter().find(|e| e.name == "Production (imported)").unwrap();
+        assert_eq!(imported.values, theirs.values, "no token of yours in it");
+    }
+
+    #[test]
+    fn halves_pair_by_file_name_not_by_the_name_inside() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        // A teammate renamed "Dev" to "DEV" in the committed file only.
+        fs::write(dir.path().join("environments/dev.yaml"), "name: DEV\nvalues:\n  baseUrl: https://dev\n  token: ''\n").unwrap();
+        fs::write(dir.path().join("environments/dev.local.yaml"), "name: Dev\nvalues:\n  token: s3cret\n").unwrap();
+        let envs = merged(dir.path());
+        assert_eq!(envs.len(), 1, "{envs:?}");
+        assert_eq!(envs[0].name, "DEV");
+        assert_eq!(envs[0].values, vec![KeyValue::new("baseUrl", "https://dev"), KeyValue::new("token", "s3cret").secret()]);
+        save_environment(&envs[0]).unwrap();
+        assert!(fs::read_to_string(dir.path().join("environments/dev.yaml")).unwrap().contains("https://dev"));
+        assert!(fs::read_to_string(dir.path().join("environments/dev.local.yaml")).unwrap().contains("s3cret"));
+    }
+
+    #[test]
+    fn a_new_environment_never_claims_another_ones_files() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        fs::write(dir.path().join("environments/dev.yml"), "name: Dev\nvalues:\n  a: '1'\n").unwrap();
+        fs::write(dir.path().join("environments/dev.local.yml"), "name: Dev\nvalues:\n  key: yml-secret\n").unwrap();
+        fs::write(dir.path().join("environments/stage.local.yaml"), "name: Stage\nvalues:\n  key: only-local\n").unwrap();
+        for name in ["Dev", "Stage"] {
+            let path = new_environment_path(dir.path(), name);
+            assert!(path.ends_with(format!("{}-2.yaml", slugify(name))), "{}", path.display());
+            save_environment(&Environment { file_path: path, ..env(name, vec![]) }).unwrap();
+        }
+        assert!(dir.path().join("environments/dev.local.yml").exists());
+        assert!(dir.path().join("environments/stage.local.yaml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_environments_folder_is_neither_read_nor_written() {
+        let base = root();
+        let coll = base.path().join("coll");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        init_collection(&coll, "C").unwrap();
+        fs::remove_dir(coll.join(ENV_DIR)).unwrap();
+        fs::write(outside.join("prod.yaml"), "name: Prod\nvalues:\n  a: '1'\n").unwrap();
+        std::os::unix::fs::symlink("../outside", coll.join(ENV_DIR)).unwrap();
+        assert!(merged(&coll).is_empty());
+        let target = Environment { file_path: coll.join(ENV_DIR).join("prod.yaml"), ..env("Prod", vec![KeyValue::new("a", "2")]) };
+        assert!(save_environment(&target).is_err());
+        assert!(fs::read_to_string(outside.join("prod.yaml")).unwrap().contains("'1'"));
+    }
+
+    #[test]
+    fn other_yaml_in_the_folder_is_not_an_environment() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        fs::write(dir.path().join("environments/docker-compose.yml"), "services:\n  web:\n    image: nginx\n").unwrap();
+        fs::write(dir.path().join("environments/empty.yaml"), "name: Empty\n").unwrap();
+        fs::write(dir.path().join("environments/latin1.yaml"), b"name: D\xe9v\n").unwrap();
+        let names: Vec<String> = merged(dir.path()).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Empty"], "a compose file and an unreadable file are skipped, the rest loads");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_collection_variables_stay_out_of_collection_yaml() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        let mut c = load_collection(dir.path()).unwrap();
+        c.variables = vec![KeyValue::new("base", "https://x"), KeyValue::new("apiKey", "sk-live-123").secret()];
+        save_collection_meta(dir.path(), &CollectionMeta::of(&c)).unwrap();
+        let shared = fs::read_to_string(dir.path().join(COLLECTION_FILE)).unwrap();
+        assert!(shared.contains("apiKey") && !shared.contains("sk-live-123"), "{shared}");
+        let local = dir.path().join(COLLECTION_LOCAL_FILE);
+        assert!(fs::read_to_string(&local).unwrap().contains("sk-live-123"));
+        assert_eq!(fs::metadata(&local).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(dir.path().join(".gitignore")).unwrap().contains("collection.local.yaml"));
+        let back = load_collection(dir.path()).unwrap();
+        assert_eq!(back.variables, c.variables);
+        assert!(back.requests().is_empty(), "the local file isn't a request");
+        // An import goes the same way.
+        let other = root();
+        write_collection(other.path(), &c).unwrap();
+        assert!(!fs::read_to_string(other.path().join(COLLECTION_FILE)).unwrap().contains("sk-live-123"));
+        // No secrets left: the local file goes.
+        c.variables[1].secret = false;
+        save_collection_meta(dir.path(), &CollectionMeta::of(&c)).unwrap();
+        assert!(!local.exists());
+    }
+
+    #[test]
+    fn an_unreadable_request_file_is_never_written_over() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let original = "<<<<<<< HEAD\nurl: https://a/important\n=======\nurl: https://b/important\n>>>>>>> branch\n";
+        fs::write(dir.path().join("get.yaml"), original).unwrap();
+        let stub = load_collection(dir.path()).unwrap().requests()[0].clone();
+        assert!(stub.unreadable.is_some());
+        assert!(save_request(&stub).is_err());
+        assert!(rename_request(&stub, "New").is_err());
+        assert!(duplicate_request(&stub).is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("get.yaml")).unwrap(), original);
+        let moved = move_request(&stub, &dir.path().join("sub")).unwrap();
+        assert_eq!(moved.file_path, dir.path().join("sub/get.yaml"));
+        assert_eq!(fs::read_to_string(&moved.file_path).unwrap(), original, "moved as it is");
+    }
+
+    #[test]
+    fn a_line_separator_in_a_field_reads_back() {
+        let dir = root();
+        init_collection(dir.path(), "C").unwrap();
+        let mut r = RequestNode::new("Get", dir.path().join("get.yaml"));
+        r.url = "https://x/a\u{2028}b".into();
+        r.scripts.post = "// a\u{2029}b\nline two\n".into();
+        save_request(&r).unwrap();
+        let back = load_collection(dir.path()).unwrap().requests()[0].clone();
+        assert_eq!(back.unreadable, None);
+        assert_eq!((back.url.as_str(), back.scripts.post.as_str()), (r.url.as_str(), r.scripts.post.as_str()));
+    }
+
+    #[test]
+    fn thousands_of_same_named_requests_import_quickly() {
+        let mut c = Collection::new("C", PathBuf::from("/c"));
+        c.children = (0..5000).map(|_| TreeNode::Request(RequestNode::new("a", PathBuf::from("/c/a.yaml")))).collect();
+        let dir = root();
+        let started = std::time::Instant::now();
+        assert_eq!(write_collection(dir.path(), &c).unwrap(), 5000);
+        assert!(dir.path().join("a-5000.yaml").exists());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn git_says_when_a_secret_file_would_be_committed() {
+        let git_ok = std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        let dir = root();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        init_collection(dir.path(), "C").unwrap();
+        let file = |name: &str| dir.path().join(ENV_DIR).join(name);
+        write_environment(dir.path(), &env("Dev", vec![KeyValue::new("k", "v").secret()])).unwrap();
+        assert_eq!(git_exposure(dir.path(), &file("dev.local.yaml")), None, "covered by the rules");
+        // A later rule undoes ours.
+        let mut ignore = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        ignore.push_str("!environments/dev.local.yaml\n");
+        fs::write(dir.path().join(".gitignore"), ignore).unwrap();
+        assert!(git_exposure(dir.path(), &file("dev.local.yaml")).unwrap().contains("isn't ignored"));
+        // Tracked before the rules existed.
+        git(&["add", "-f", "environments/dev.local.yaml"]);
+        assert!(git_exposure(dir.path(), &file("dev.local.yaml")).unwrap().contains("tracked"));
+        assert_eq!(secret_files(dir.path()), vec![file("dev.local.yaml")]);
     }
 }

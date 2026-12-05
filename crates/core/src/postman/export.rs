@@ -306,7 +306,13 @@ pub fn export_collection(collection: &Collection) -> String {
     let mut doc = Map::new();
     doc.insert("info".into(), Value::Object(info));
     doc.insert("item".into(), Value::Array(items));
-    let variables = key_values(&collection.variables);
+    // Secret values stay home, as with environments.
+    let blanked: Vec<KeyValue> = collection
+        .variables
+        .iter()
+        .map(|v| if v.secret { KeyValue { value: String::new(), ..v.clone() } } else { v.clone() })
+        .collect();
+    let variables = key_values(&blanked);
     if !variables.is_empty() {
         doc.insert("variable".into(), Value::Array(variables));
     }

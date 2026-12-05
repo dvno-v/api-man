@@ -17,29 +17,38 @@ pub struct Watcher {
     pub root: PathBuf,
 }
 
-fn is_noise(path: &Path) -> bool {
+/// Changes not worth a reload. Only the part of the path inside the
+/// collection counts: a collection kept under some `target/` folder still
+/// reloads.
+fn is_noise(root: &Path, path: &Path) -> bool {
+    let inside = path.strip_prefix(root).unwrap_or(path);
     let text = path.to_string_lossy();
-    path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "node_modules" | "target")))
+    inside.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | "node_modules" | "target")))
         || text.ends_with('~')
         || text.ends_with(".swp")
         || text.ends_with(".tmp")
+        || text.ends_with(".apiman-tmp")
 }
 
 /// Calls `on_change` (from a background thread) after changes under `root` settle.
 pub fn watch(root: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watcher, String> {
     let (tx, rx) = mpsc::channel::<()>();
-    let mut inner = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    let base = root.to_path_buf();
+    let handler = move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event {
             if event.kind.is_access() {
                 return;
             }
-            if event.paths.iter().all(|p| is_noise(p)) && !event.paths.is_empty() {
+            if event.paths.iter().all(|p| is_noise(&base, p)) && !event.paths.is_empty() {
                 return;
             }
             let _ = tx.send(());
         }
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    // Links aren't followed: the tree doesn't read through them either, and
+    // one could point the watch at a whole home folder.
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let mut inner = notify::RecommendedWatcher::new(handler, config).map_err(|e| e.to_string())?;
     inner.watch(root, RecursiveMode::Recursive).map_err(|e| e.to_string())?;
 
     std::thread::Builder::new()
@@ -76,7 +85,10 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(is_noise(Path::new("/c/.git/index")));
-        assert!(!is_noise(Path::new("/c/users/list.yaml")));
+        assert!(is_noise(Path::new("/c"), Path::new("/c/.git/index")));
+        assert!(!is_noise(Path::new("/c"), Path::new("/c/users/list.yaml")));
+        // Above the collection, `target` is just a folder name.
+        assert!(!is_noise(Path::new("/w/target/c"), Path::new("/w/target/c/list.yaml")));
+        assert!(is_noise(Path::new("/w/target/c"), Path::new("/w/target/c/target/x.yaml")));
     }
 }

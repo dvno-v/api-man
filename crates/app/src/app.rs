@@ -215,6 +215,12 @@ impl ImageCache {
 pub struct Workspace {
     pub collection: Collection,
     pub environments: Vec<Environment>,
+    /// The environments as last read or written. Only those that differ are
+    /// saved: rewriting every file on each edit would drop comments and
+    /// formatting from files nobody touched.
+    pub env_disk: Vec<Environment>,
+    /// Secret files already checked against git this session.
+    pub secrets_checked: HashSet<PathBuf>,
     pub active_env: String,
     /// Variables set by scripts. Session only: a token pulled from a login
     /// response is exactly what must never land in a committed file.
@@ -620,6 +626,7 @@ impl App {
         let now = Instant::now();
         let Some(ws) = self.ws.as_mut() else { return };
         let mut errors = Vec::new();
+        let mut wrote = false;
         // A failed write stays pending, so a reload doesn't swap the edits for
         // what is on disk; it is retried, and reported once per failure.
         if ws.meta_save_at.is_some_and(|t| t <= now) {
@@ -627,6 +634,7 @@ impl App {
                 Ok(()) => {
                     ws.meta_save_at = None;
                     ws.meta_save_failed = false;
+                    wrote = true;
                 }
                 Err(e) => {
                     ws.meta_save_at = Some(now + SAVE_RETRY);
@@ -637,10 +645,21 @@ impl App {
             }
         }
         if ws.env_save_at.is_some_and(|t| t <= now) {
-            let failed: Vec<String> = ws.environments.iter().filter_map(|env| store::save_environment(env).err()).map(|e| e.0).collect();
+            let mut failed = Vec::new();
+            let changed: Vec<Environment> = ws.environments.iter().filter(|e| !ws.env_disk.contains(e)).cloned().collect();
+            for env in &changed {
+                match store::save_environment(env) {
+                    Ok(_) => {
+                        ws.env_disk.retain(|d| d.file_path != env.file_path);
+                        ws.env_disk.push(env.clone());
+                    }
+                    Err(e) => failed.push(e.0),
+                }
+            }
             if failed.is_empty() {
                 ws.env_save_at = None;
                 ws.env_save_failed = false;
+                wrote = true;
             } else {
                 ws.env_save_at = Some(now + SAVE_RETRY);
                 if !std::mem::replace(&mut ws.env_save_failed, true) {
@@ -652,8 +671,30 @@ impl App {
         for e in errors {
             self.error(e);
         }
+        if wrote {
+            self.check_secret_files();
+        }
         if let Some(at) = pending {
             self.ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    /// Warns, once per file and session, when git would commit a secrets
+    /// file despite the ignore rules.
+    pub fn check_secret_files(&mut self) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        let root = ws.root().to_path_buf();
+        let mut warnings = Vec::new();
+        for file in store::secret_files(&root) {
+            if ws.secrets_checked.insert(file.clone())
+                && let Some(why) = store::git_exposure(&root, &file)
+            {
+                let shown = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+                warnings.push(format!("{shown} {why}. Its secret values would be committed."));
+            }
+        }
+        for warning in warnings {
+            self.toast(ToastKind::Error, "Secrets could be committed", warning);
         }
     }
 
@@ -704,6 +745,8 @@ impl App {
         self.drop_workspace();
         self.ws = Some(Workspace {
             collection,
+            env_disk: environments.clone(),
+            secrets_checked: HashSet::new(),
             environments,
             active_env,
             runtime: VarMap::new(),
@@ -732,6 +775,7 @@ impl App {
             && let Some(active) = saved.active.filter(|a| ws.tabs.contains(a)) {
                 ws.active = Some(active);
             }
+        self.check_secret_files();
     }
 
     /// Lets go of the open collection, stopping its sends and its run.
@@ -800,6 +844,7 @@ impl App {
                 return;
             }
         };
+        ws.env_disk = environments.clone();
         // Edits waiting for their debounced save win over the file.
         if ws.meta_save_at.is_some() {
             let children = std::mem::take(&mut collection.children);
@@ -1605,7 +1650,7 @@ impl App {
         if !postman::looks_like_environment(json) {
             return self.error("That file looks like a collection, not an environment.");
         }
-        match postman::import_environment(json).map_err(|e| e.0).and_then(|env| store::write_environment(&root, &env).map(|_| env).map_err(|e| e.0)) {
+        match postman::import_environment(json).map_err(|e| e.0).and_then(|env| store::write_environment(&root, &env).map_err(|e| e.0)) {
             Ok(env) => {
                 self.refresh();
                 self.toast(ToastKind::Success, format!("Imported environment \u{201c}{}\u{201d}", env.name), "");

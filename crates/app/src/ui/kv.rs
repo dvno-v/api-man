@@ -57,10 +57,26 @@ fn to_bulk(rows: &[KeyValue]) -> String {
         .join("\n")
 }
 
-fn from_bulk(text: &str, previous: &[KeyValue]) -> Vec<KeyValue> {
+/// The row `name`, `value`, on line `index` most likely was in `rows`: the
+/// one with its name, else its value, else the one on its line.
+fn anchor<'a>(rows: &'a [KeyValue], name: &str, value: &str, index: usize) -> Option<&'a KeyValue> {
+    rows.iter()
+        .find(|r| r.name == name)
+        .or_else(|| rows.iter().find(|r| !value.is_empty() && r.value == value))
+        .or_else(|| rows.get(index))
+}
+
+/// Parses bulk text. Flags (secret, file) can't be typed, so each row takes
+/// them from where it came from: `origin`, the rows as bulk editing began,
+/// and `previous`, the last keystroke's. Anchoring only to the previous
+/// rows lost a secret flag for good at the first half-typed name or `/`,
+/// and the value then went into the committed file. A row stays secret if
+/// either says so: wrongly secret only keeps a value out of git.
+fn from_bulk(text: &str, origin: &[KeyValue], previous: &[KeyValue]) -> Vec<KeyValue> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .map(|(index, line)| {
             let (enabled, line) = match line.trim_start().strip_prefix("//") {
                 Some(rest) => (false, rest.trim_start()),
                 None => (true, line.trim_start()),
@@ -69,9 +85,11 @@ fn from_bulk(text: &str, previous: &[KeyValue]) -> Vec<KeyValue> {
                 Some((k, v)) => (k.trim().to_string(), v.strip_prefix(' ').unwrap_or(v).to_string()),
                 None => (line.trim().to_string(), String::new()),
             };
-            // Keep flags (secret, file) for rows that survived the edit.
-            let old = previous.iter().find(|r| r.name == name);
-            KeyValue { name, value, enabled, secret: old.is_some_and(|o| o.secret), file: old.is_some_and(|o| o.file) }
+            let first = anchor(origin, &name, &value, index);
+            let last = anchor(previous, &name, &value, index);
+            let secret = first.is_some_and(|o| o.secret) || last.is_some_and(|o| o.secret);
+            let file = first.or(last).is_some_and(|o| o.file);
+            KeyValue { name, value, enabled, secret, file }
         })
         .collect()
 }
@@ -79,7 +97,15 @@ fn from_bulk(text: &str, previous: &[KeyValue]) -> Vec<KeyValue> {
 fn bulk(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
     let p = Palette::of(ui.ctx());
     let text_id = opts.id.with("bulk-text");
-    let mut text = ui.ctx().data(|d| d.get_temp::<String>(text_id)).filter(|t| from_bulk(t, rows) == *rows).unwrap_or_else(|| to_bulk(rows));
+    let origin_id = opts.id.with("bulk-origin");
+    let origin: Vec<KeyValue> = ui.ctx().data(|d| d.get_temp(origin_id)).unwrap_or_else(|| rows.clone());
+    // Text still describing these rows is kept as typed; otherwise (first
+    // view, or rows changed elsewhere) it starts over from the rows.
+    let (mut text, origin) = match ui.ctx().data(|d| d.get_temp::<String>(text_id)).filter(|t| from_bulk(t, &origin, rows) == *rows) {
+        Some(text) => (text, origin),
+        None => (to_bulk(rows), rows.clone()),
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(origin_id, origin.clone()));
     ui.horizontal(|ui| {
         widgets::hint(ui, "One per line as key: value. Start a line with // to disable it.");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| bulk_toggle(ui, opts.id));
@@ -94,7 +120,7 @@ fn bulk(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
     let _ = p;
     let mut changed = false;
     if response.changed() {
-        let parsed = from_bulk(&text, rows);
+        let parsed = from_bulk(&text, &origin, rows);
         if parsed != *rows {
             *rows = parsed;
             changed = true;
@@ -324,12 +350,34 @@ mod tests {
         ];
         let text = to_bulk(&rows);
         assert_eq!(text, "Accept: application/json\n// X-Debug: 1\ntoken: abc: def");
-        assert_eq!(from_bulk(&text, &rows), rows);
+        assert_eq!(from_bulk(&text, &rows, &rows), rows);
+    }
+
+    /// Typed a keystroke at a time, as a person would.
+    #[test]
+    fn a_secret_stays_secret_through_every_keystroke() {
+        let origin = vec![KeyValue::new("base", "https://x"), KeyValue::new("apiKey", "sk-live-123").secret()];
+        let steps = [
+            "base: https://x\n/apiKey: sk-live-123",
+            "base: https://x\n// apiKey: sk-live-123",
+            "base: https://x\n// apiKe: sk-live-123",
+            "base: https://x\n// api_key: sk-live-123",
+            "base: https://x\napi_key: sk-live-12",
+            "added: 1\nbase: https://x\napi_key: sk-live-1",
+        ];
+        let mut previous = origin.clone();
+        for text in steps {
+            let rows = from_bulk(text, &origin, &previous);
+            previous = rows.clone();
+            let key = rows.iter().find(|r| r.name.contains("pi")).unwrap();
+            assert!(key.secret, "lost at {text:?}");
+            assert!(!rows.iter().find(|r| r.name == "base").unwrap().secret);
+        }
     }
 
     #[test]
     fn bulk_accepts_loose_input() {
-        let parsed = from_bulk("  a:1\n\nb\n//c: 3", &[]);
+        let parsed = from_bulk("  a:1\n\nb\n//c: 3", &[], &[]);
         assert_eq!(parsed, vec![KeyValue::new("a", "1"), KeyValue::new("b", ""), KeyValue::new("c", "3").disabled()]);
     }
 }

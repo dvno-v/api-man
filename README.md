@@ -15,6 +15,7 @@ conflict.
 ```
 my-api/
   collection.yaml          name, shared variables, headers, auth, scripts
+  collection.local.yaml    git-ignored: values of secret collection variables
   users/
     folder.yaml            optional: folder auth, scripts, docs
     list-users.yaml
@@ -22,7 +23,7 @@ my-api/
   environments/
     dev.yaml               committed: variable names, non-secret values
     dev.local.yaml         git-ignored: the secrets
-  .gitignore               created for you, excludes *.local.yaml
+  .gitignore               created for you, excludes the *.local.yaml files
 ```
 
 A request file:
@@ -70,7 +71,10 @@ unchanged.
   the URL bar lists any variable the request uses that isn't defined.
 - **Environments**: switch from the top bar. Mark a value secret with the lock and it is written
   only to the git-ignored `*.local.yaml`, so a team can share an environment's shape without its
-  credentials.
+  credentials. Collection variables work the same way, through `collection.local.yaml`. An
+  environment's two files are paired by file name, so renaming it inside the file keeps its
+  secrets, and an imported environment that shares a name with yours comes in as
+  "Name (imported)" rather than mixing with it.
 - **Scripting**: pre-request and post-response JavaScript at collection, folder, and request
   level, run outermost first. Postman's `pm.*` API is implemented, so scripts pasted from Postman
   run unchanged: `pm.test`, `pm.expect` (chai-style), `pm.response.*`, `pm.environment` /
@@ -204,9 +208,13 @@ collection, so they can't end up in a commit.
   beyond `pm.sendRequest`, and a time limit: 5 s of running, plus up to 60 s waiting on timers. That is a guardrail against mistakes, not a security
   boundary: as with Postman or Bruno, you're running code you or your team wrote. Read the
   scripts in a third-party collection before running it.
-- Secrets marked in an environment are written only to `*.local.yaml`, which the generated
-  `.gitignore` excludes. Auth values typed directly into a request or the collection land in
-  committed files, so point those at a variable instead.
+- Secrets marked in an environment or the collection are written only to the `*.local.yaml`
+  files, owner-only, which the generated `.gitignore` excludes. If git would commit one anyway
+  (it was tracked before, or a later `.gitignore` rule un-ignores it), the app says so. Exports
+  leave secret values blank. Auth values typed directly into a request or the collection land
+  in committed files, so point those at a variable instead.
+- A collection can't reach outside its folder through links: a linked `environments` folder
+  isn't read or written, and the tree and live reload don't follow links.
 - Turning off TLS verification in Settings applies to the whole app and is flagged while off.
 - `Authorization`, `Proxy-Authorization`, and `Cookie` are dropped when a redirect leaves the
   origin: another host, another port, or https to http. Jar cookies follow their own domain

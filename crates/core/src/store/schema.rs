@@ -375,6 +375,21 @@ pub fn folder_meta_to_yaml(meta: &FolderMeta) -> String {
 
 pub fn environment_from_yaml(text: &str, file_path: &Path, fallback_name: &str, local: bool) -> Result<Environment, String> {
     let raw = yaml::parse(text)?;
+    // Only a file shaped like an environment is one: other YAML that ends
+    // up in the folder (a compose file, notes) must not be loaded, and then
+    // rewritten as an environment on the next save.
+    match &raw {
+        serde_yaml_ng::Value::Null => {}
+        serde_yaml_ng::Value::Mapping(map) => {
+            for key in map.keys() {
+                let key = key.as_str().unwrap_or("");
+                if !matches!(key, "name" | "values" | "variables" | "vars") {
+                    return Err(format!("not an environment: it has a \u{201c}{key}\u{201d} key"));
+                }
+            }
+        }
+        _ => return Err("not an environment: expected a mapping".into()),
+    }
     Ok(Environment {
         name: yaml::get_string(&raw, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| fallback_name.to_string()),
         file_path: file_path.to_path_buf(),

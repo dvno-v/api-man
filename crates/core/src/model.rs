@@ -329,6 +329,10 @@ pub struct RequestNode {
     /// Sort order within its folder.
     pub seq: i64,
     pub docs: String,
+    /// Set when the file couldn't be read (a merge conflict, a typo): why.
+    /// Such a request is a placeholder, so it's never written over the file.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 impl RequestNode {
@@ -377,6 +381,9 @@ impl FolderNode {
     }
 }
 
+// Most nodes are requests, so boxing them would add an indirection to the
+// common case to save space in the rare one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TreeNode {

@@ -168,11 +168,19 @@ fn block_header(s: &str) -> String {
     header
 }
 
+/// Characters a YAML reader won't take back as written outside a
+/// double-quoted escape: controls, the Unicode line and paragraph
+/// separators and NEL (line breaks to YAML 1.1), and the non-characters
+/// YAML excludes from its printable set (a mid-file BOM, U+FFFE, U+FFFF).
+fn needs_escape(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+}
+
 /// Multi-line strings become literal blocks when nothing would be lost.
 fn use_literal_block(s: &str) -> bool {
     s.contains('\n')
         && s.split('\n').any(|l| !l.is_empty())
-        && !s.chars().any(|c| c == '\r' || (c.is_control() && c != '\n' && c != '\t'))
+        && !s.chars().any(|c| c == '\r' || (needs_escape(c) && c != '\n' && c != '\t'))
 }
 
 fn inline_scalar(node: &Node) -> String {
@@ -201,7 +209,11 @@ fn double_quoted(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            '\u{85}' => out.push_str("\\N"),
+            '\u{2028}' => out.push_str("\\L"),
+            '\u{2029}' => out.push_str("\\P"),
             c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if needs_escape(c) => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -213,7 +225,7 @@ fn is_plain_safe(s: &str) -> bool {
     if s.is_empty() || s.trim() != s {
         return false;
     }
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(needs_escape) {
         return false;
     }
     let mut chars = s.chars();
@@ -285,11 +297,125 @@ fn looks_like_non_string(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Parses a YAML document; an empty document is `Null`.
+///
+/// Aliases (`*a`) repeat what their anchor (`&a`) holds, so a small file can
+/// stand for an enormous document. The parser caps how often aliases are
+/// followed, not how much they expand to, so the document is built under a
+/// size budget instead: a few times the file's size, which no file api-man
+/// writes comes near (it never writes aliases).
 pub fn parse(text: &str) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_yaml_ng::from_str::<Value>(text).map_err(|e| e.to_string())
+    let budget = text.len().saturating_mul(4).saturating_add(1 << 20);
+    BUDGET.with(|b| b.set(budget));
+    let parsed = serde_yaml_ng::from_str::<Bounded>(text).map(|b| b.0).map_err(|e| e.to_string());
+    BUDGET.with(|b| b.set(usize::MAX));
+    parsed
+}
+
+thread_local! {
+    /// Bytes the document being parsed may still grow by.
+    static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Spends `n` of the budget, or fails the parse.
+fn spend<E: serde::de::Error>(n: usize) -> Result<(), E> {
+    BUDGET.with(|b| match b.get().checked_sub(n) {
+        Some(left) => {
+            b.set(left);
+            Ok(())
+        }
+        None => Err(E::custom("the document expands far beyond its size (aliases?)")),
+    })
+}
+
+/// A [`Value`] built while counting what it costs. Tags are dropped: the
+/// store's documents never use them.
+struct Bounded(Value);
+
+impl<'de> serde::Deserialize<'de> for Bounded {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(BoundedVisitor).map(Bounded)
+    }
+}
+
+struct BoundedVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Value, E> {
+        spend(16)?;
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Value, E> {
+        spend(16)?;
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Value, E> {
+        spend(16)?;
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        spend(16)?;
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
+        spend(16 + v.len())?;
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Value, E> {
+        spend(16 + v.len())?;
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        spend(16)?;
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
+        self.visit_unit()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(BoundedVisitor)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Bounded(item)) = seq.next_element()? {
+            spend::<A::Error>(16)?;
+            items.push(item);
+        }
+        Ok(Value::Sequence(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = serde_yaml_ng::Mapping::new();
+        while let Some((Bounded(k), Bounded(v))) = map.next_entry()? {
+            spend::<A::Error>(32)?;
+            out.insert(k, v);
+        }
+        Ok(Value::Mapping(out))
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
+        // A tagged value (`!tag x`): keep the value, drop the tag.
+        use serde::de::VariantAccess;
+        let (_tag, variant): (String, _) = data.variant()?;
+        variant.newtype_variant::<Bounded>().map(|b| b.0)
+    }
 }
 
 /// Looks up `key` in a mapping value.
@@ -331,6 +457,28 @@ mod tests {
         let text = emit(&doc);
         let parsed = parse(&text).unwrap_or_else(|e| panic!("{e}\n---\n{text}"));
         assert_eq!(get_string(&parsed, "k").as_deref(), Some(s), "emitted:\n{text}");
+    }
+
+    #[test]
+    fn line_separators_and_non_characters_survive_a_round_trip() {
+        for s in ["a\u{2028}b", "a\u{2029}b", "a\u{85}b", "mid\u{feff}bom", "\u{fffe}\u{ffff}", "two\nlines\u{2028}here\n"] {
+            roundtrip(s);
+        }
+    }
+
+    #[test]
+    fn alias_bombs_are_refused() {
+        let mut text = format!("docs: &a \"{}\"\nheaders:\n", "A".repeat(256 * 1024));
+        for i in 0..2000 {
+            text.push_str(&format!("  h{i}: *a\n"));
+        }
+        let err = parse(&text).unwrap_err();
+        assert!(err.contains("expands"), "{err}");
+        // A modest alias still reads.
+        let ok = parse("base: &b {x: 1}\nother: *b\n").unwrap();
+        assert_eq!(get(&ok, "other"), get(&ok, "base"));
+        // And the budget doesn't leak into the next parse.
+        assert!(parse(&"k: v\n".repeat(10)).is_ok());
     }
 
     #[test]
