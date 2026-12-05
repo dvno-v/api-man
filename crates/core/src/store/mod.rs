@@ -27,6 +27,10 @@ pub const COLLECTION_FILE: &str = "collection.yaml";
 pub const FOLDER_FILE: &str = "folder.yaml";
 pub const ENV_DIR: &str = "environments";
 const GITIGNORE_LINE: &str = "environments/*.local.yaml\n";
+/// Request file names (without `.yaml`) the tree reads as something else.
+const RESERVED_FILES: [&str; 2] = ["collection", "folder"];
+/// Directory names the tree skips, so a folder can't be called that.
+const SKIPPED_DIRS: [&str; 3] = [ENV_DIR, "node_modules", "target"];
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -99,6 +103,23 @@ fn unique_path(dir: &Path, base: &str, ext: &str) -> PathBuf {
     candidate
 }
 
+/// A free path for a request called `name` in `dir`: `slug.yaml`, else
+/// `slug-2.yaml`, `-3`, ... never a name the tree reserves. `current`, the
+/// request's own path, counts as free, so renaming to an equivalent name
+/// keeps the file where it is.
+fn request_path(dir: &Path, name: &str, current: Option<&Path>) -> PathBuf {
+    let base = slugify(name);
+    let mut n = 1;
+    loop {
+        let stem = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+        let candidate = dir.join(format!("{stem}.yaml"));
+        if !RESERVED_FILES.contains(&stem.as_str()) && (current == Some(candidate.as_path()) || !candidate.exists()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Folders first, then explicit `seq`, then name.
 pub fn sort_nodes(nodes: &mut [TreeNode]) {
     nodes.sort_by(|a, b| {
@@ -125,7 +146,7 @@ fn read_tree(dir: &Path) -> Result<Vec<TreeNode>> {
         let Ok(kind) = entry.file_type() else { continue };
 
         if kind.is_dir() {
-            if name.starts_with('.') || name == ENV_DIR || name == "node_modules" || name == "target" {
+            if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_str()) {
                 continue;
             }
             nodes.push(TreeNode::Folder(read_folder(&path)?));
@@ -341,7 +362,7 @@ pub fn rename_environment(root: &Path, env: &Environment, name: &str) -> Result<
 }
 
 pub fn create_request(dir: &Path, name: &str) -> Result<RequestNode> {
-    let path = unique_path(dir, &slugify(name), ".yaml");
+    let path = request_path(dir, name, None);
     let request = RequestNode::new(name, path);
     save_request(&request)?;
     Ok(request)
@@ -353,7 +374,7 @@ pub fn duplicate_request(request: &RequestNode) -> Result<RequestNode> {
     let name = format!("{} copy", request.name);
     let mut copy = request.clone();
     copy.name = name.clone();
-    copy.set_path(unique_path(&dir, &slugify(&name), ".yaml"));
+    copy.set_path(request_path(&dir, &name, None));
     copy.seq = request.seq;
     save_request(&copy)?;
     Ok(copy)
@@ -363,7 +384,7 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     let base = slugify(name);
     let mut dir = parent.join(&base);
     let mut n = 2;
-    while dir.exists() {
+    while dir.exists() || SKIPPED_DIRS.contains(&dir.file_name().unwrap_or_default().to_string_lossy().as_ref()) {
         dir = parent.join(format!("{base}-{n}"));
         n += 1;
     }
@@ -385,14 +406,9 @@ pub fn delete_node(target: &Path) -> Result<()> {
 /// Renames a request, moving it to a new file when the slug changes.
 pub fn rename_request(request: &RequestNode, new_name: &str) -> Result<RequestNode> {
     let dir = request.file_path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let current = request.file_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let desired = slugify(new_name);
-
     let mut renamed = request.clone();
     renamed.name = new_name.to_string();
-    if strip_yaml(&current) != desired {
-        renamed.set_path(unique_path(&dir, &desired, ".yaml"));
-    }
+    renamed.set_path(request_path(&dir, new_name, Some(&request.file_path)));
     save_request(&renamed)?;
     if renamed.file_path != request.file_path {
         delete_node(&request.file_path)?;
@@ -414,7 +430,7 @@ pub fn move_request(request: &RequestNode, dir: &Path) -> Result<RequestNode> {
         return Ok(request.clone());
     }
     let mut moved = request.clone();
-    moved.set_path(unique_path(dir, &slugify(&request.name), ".yaml"));
+    moved.set_path(request_path(dir, &request.name, None));
     save_request(&moved)?;
     delete_node(&request.file_path)?;
     Ok(moved)
@@ -443,11 +459,12 @@ pub fn init_collection(root: &Path, name: &str) -> Result<()> {
 // Materialising an in-memory collection (fresh from an import)
 // ---------------------------------------------------------------------------
 
-/// Hands back a basename unique within `taken`, appending -2, -3, ... as needed.
-fn unique_name(base: &str, taken: &mut Vec<String>) -> String {
+/// Hands back a basename unique within `taken` and not in `reserved`,
+/// appending -2, -3, ... as needed.
+fn unique_name(base: &str, taken: &mut Vec<String>, reserved: &[&str]) -> String {
     let mut candidate = base.to_string();
     let mut n = 2;
-    while taken.contains(&candidate) {
+    while taken.contains(&candidate) || reserved.contains(&candidate.as_str()) {
         candidate = format!("{base}-{n}");
         n += 1;
     }
@@ -461,7 +478,8 @@ fn write_nodes(dir: &Path, nodes: &[TreeNode]) -> Result<usize> {
     let mut written = 0;
 
     for (index, node) in nodes.iter().enumerate() {
-        let base = unique_name(&slugify(node.name()), &mut taken);
+        let reserved: &[&str] = if node.is_folder() { &SKIPPED_DIRS } else { &RESERVED_FILES };
+        let base = unique_name(&slugify(node.name()), &mut taken, reserved);
         match node {
             TreeNode::Folder(folder) => {
                 let child = dir.join(&base);
@@ -569,6 +587,73 @@ mod tests {
         let c = load_collection(dir.path()).unwrap();
         assert_eq!(c.children.len(), 1);
         assert_eq!(c.children[0].name(), "New Name");
+    }
+
+    #[test]
+    fn requests_never_take_a_reserved_file_name() {
+        let dir = root();
+        init_collection(dir.path(), "API").unwrap();
+        let sub = create_folder(dir.path(), "Sub").unwrap();
+        // collection.yaml and folder.yaml are read as settings, never as requests.
+        let a = create_request(dir.path(), "Collection").unwrap();
+        let b = create_request(dir.path(), "Folder").unwrap();
+        let c = create_request(&sub, "collection").unwrap();
+        let d = rename_request(&create_request(&sub, "Other").unwrap(), "Folder").unwrap();
+        let e = duplicate_request(&RequestNode::new("Folder", sub.join("x.yaml"))).unwrap();
+        let f = move_request(&create_request(&sub, "Folder").unwrap(), dir.path()).unwrap();
+        let names: Vec<_> = [&a, &b, &c, &d, &e, &f].iter().map(|r| r.file_path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["collection-2.yaml", "folder-2.yaml", "collection-2.yaml", "folder-2.yaml", "folder-copy.yaml", "folder-3.yaml"]);
+        let tree = load_collection(dir.path()).unwrap();
+        assert_eq!(tree.name, "API", "collection.yaml is untouched");
+        let mut loaded: Vec<_> = tree.requests().iter().map(|r| r.name.clone()).collect();
+        loaded.sort();
+        assert_eq!(loaded, ["Collection", "Folder", "Folder", "Folder", "Folder copy", "collection"]);
+    }
+
+    #[test]
+    fn renaming_to_an_equivalent_name_keeps_the_file() {
+        let dir = root();
+        init_collection(dir.path(), "API").unwrap();
+        create_request(dir.path(), "Ping").unwrap();
+        let second = create_request(dir.path(), "Ping").unwrap();
+        assert_eq!(second.file_path.file_name().unwrap(), "ping-2.yaml");
+        let renamed = rename_request(&second, "PING").unwrap();
+        assert_eq!(renamed.file_path, second.file_path, "no churn to ping-3.yaml");
+        assert_eq!(load_collection(dir.path()).unwrap().requests().len(), 2);
+    }
+
+    #[test]
+    fn folders_never_take_a_name_the_tree_skips() {
+        let dir = root();
+        init_collection(dir.path(), "API").unwrap();
+        for name in ["Environments", "Target"] {
+            let made = create_folder(dir.path(), name).unwrap();
+            assert!(made.file_name().unwrap().to_string_lossy().ends_with("-2"), "{name} -> {}", made.display());
+        }
+        let tree = load_collection(dir.path()).unwrap();
+        let mut names: Vec<_> = tree.children.iter().map(|n| n.name().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["Environments", "Target"]);
+        assert!(load_environments(dir.path()).unwrap().is_empty(), "no folder.yaml read as an environment");
+    }
+
+    #[test]
+    fn an_import_with_reserved_names_keeps_everything() {
+        let dir = root();
+        let mut c = Collection::new("Imported", dir.path().to_path_buf());
+        let mut env_folder = FolderNode::new("Environments", PathBuf::new());
+        env_folder.children.push(TreeNode::Request(RequestNode::new("Folder", PathBuf::new())));
+        c.children.push(TreeNode::Folder(env_folder));
+        c.children.push(TreeNode::Request(RequestNode::new("Collection", PathBuf::new())));
+        assert_eq!(write_collection(dir.path(), &c).unwrap(), 2);
+
+        let tree = load_collection(dir.path()).unwrap();
+        assert_eq!(tree.name, "Imported", "the request didn't overwrite collection.yaml");
+        let mut names: Vec<_> = tree.requests().iter().map(|r| r.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["Collection", "Folder"]);
+        assert!(tree.children.iter().any(|n| n.name() == "Environments"));
+        assert!(load_environments(dir.path()).unwrap().is_empty());
     }
 
     #[test]
