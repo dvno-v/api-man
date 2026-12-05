@@ -128,8 +128,7 @@ fn filter(ui: &mut Ui, ws: &mut Workspace, p: &Palette) {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut ws.ui.filter)
                             .id(id)
-                            .frame(egui::Frame::NONE)
-                            .margin(egui::Margin::symmetric(0, 6))
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
                             .desired_width(ui.available_width() - clear_w)
                             .font(theme::ui_font(12.5))
                             .hint_text(egui::RichText::new("Filter by name, URL, or method").color(p.text_faint)),

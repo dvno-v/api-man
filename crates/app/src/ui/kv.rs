@@ -40,7 +40,7 @@ pub fn bulk_toggle(ui: &mut Ui, id: Id) {
     let bulk = is_bulk(ui, id);
     let label = if bulk { "Table view" } else { "Bulk edit" };
     let glyph = if bulk { icon::TABLE } else { icon::TEXT_ALIGN_LEFT };
-    if widgets::button_sized(ui, Some(glyph), label, widgets::Kind::Subtle, 26.0).clicked() {
+    if widgets::button_sized(ui, Some(glyph), label, widgets::Kind::Subtle, 22.0).clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(id.with("bulk"), !bulk));
     }
 }
@@ -80,7 +80,10 @@ fn bulk(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
     let p = Palette::of(ui.ctx());
     let text_id = opts.id.with("bulk-text");
     let mut text = ui.ctx().data(|d| d.get_temp::<String>(text_id)).filter(|t| from_bulk(t, rows) == *rows).unwrap_or_else(|| to_bulk(rows));
-    widgets::hint(ui, "One per line as key: value. Start a line with // to disable it.");
+    ui.horizontal(|ui| {
+        widgets::hint(ui, "One per line as key: value. Start a line with // to disable it.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| bulk_toggle(ui, opts.id));
+    });
     ui.add_space(6.0);
     let response = crate::code_editor::show(
         ui,
@@ -102,6 +105,16 @@ fn bulk(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
 }
 
 fn table(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        table_rows(ui, rows, opts)
+    })
+    .inner
+}
+
+// Indexes past the end on purpose: index `rows.len()` is the blank row.
+#[allow(clippy::needless_range_loop)]
+fn table_rows(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
     let p = Palette::of(ui.ctx());
     let width = ui.available_width().max(320.0);
     let actions_w = 30.0 + if opts.secrets { 28.0 } else { 0.0 } + if opts.files { 28.0 } else { 0.0 };
@@ -117,6 +130,8 @@ fn table(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
     };
     caption(head.left() + CHECK_W + 9.0, "KEY");
     caption(head.left() + CHECK_W + key_w + 9.0, "VALUE");
+    let toggle = Rect::from_min_max(Pos2::new(head.right() - 92.0, head.top() + 2.0), Pos2::new(head.right() - 4.0, head.bottom() - 2.0));
+    ui.scope_builder(UiBuilder::new().max_rect(toggle).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| bulk_toggle(ui, opts.id));
     if !rows.is_empty() {
         let enabled_all = rows.iter().all(|r| r.enabled);
         let cell = Rect::from_min_size(head.min, vec2(CHECK_W, head.height()));
@@ -168,8 +183,7 @@ fn table(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
         let key_rect = Rect::from_min_max(Pos2::new(key_x, rect.top()), Pos2::new(value_x, rect.bottom()));
         let key_edit = TextEdit::singleline(&mut row.name)
             .id(opts.id.with(("k", i)))
-            .frame(egui::Frame::NONE)
-            .margin(egui::Margin::symmetric(9, 7))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(9, 7)))
             .desired_width(key_w - 18.0)
             .font(theme::ui_font(13.0))
             .text_color(text_color)
@@ -197,8 +211,7 @@ fn table(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
             };
             let mut edit = TextEdit::singleline(&mut row.value)
                 .id(opts.id.with(("v", i)))
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::symmetric(9, 7))
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(9, 7)))
                 .desired_width(value_w - 18.0)
                 .font(theme::ui_font(13.0))
                 .text_color(text_color)
@@ -211,11 +224,10 @@ fn table(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bool {
             if out.response.response.changed() {
                 changed = true;
             }
-            if let (Some(l), false) = (lookup, masked) {
-                if out.response.response.hovered() {
+            if let (Some(l), false) = (lookup, masked)
+                && out.response.response.hovered() {
                     widgets::var_hover_card(ui, &out.response.response, out.galley_pos, &out.galley, &row.value, l);
                 }
-            }
             if row.secret && !ghost && hovered {
                 let eye = Rect::from_center_size(Pos2::new(actions_x - 16.0, rect.center().y), vec2(22.0, 22.0));
                 let eye_response = ui.put(eye, |ui: &mut Ui| {

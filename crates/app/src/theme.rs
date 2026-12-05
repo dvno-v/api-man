@@ -204,10 +204,13 @@ fn fonts() -> FontDefinitions {
     fonts.families.insert(FontFamily::Monospace, mono);
 
     // Phosphor icons resolve from every family, so they mix into any label.
+    // They sit right after the text font, which has no private-use glyphs
+    // (they were stripped from the bundled copies) to shadow them.
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    for family in [medium(), semibold(), FontFamily::Monospace] {
+    for family in [FontFamily::Proportional, medium(), semibold(), FontFamily::Monospace] {
         if let Some(list) = fonts.families.get_mut(&family) {
-            list.insert(1.min(list.len()), "phosphor".to_string());
+            list.retain(|name| name != "phosphor");
+            list.insert(1, "phosphor".to_string());
         }
     }
     fonts

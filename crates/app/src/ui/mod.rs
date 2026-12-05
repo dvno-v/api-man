@@ -51,11 +51,10 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
     let overlay = app.modal.is_some() || app.palette.is_some();
 
-    if pressed(cmd, Key::K) || pressed(cmd, Key::P) {
-        if app.modal.is_none() {
+    if (pressed(cmd, Key::K) || pressed(cmd, Key::P))
+        && app.modal.is_none() {
             app.act(Action::TogglePalette);
         }
-    }
     if overlay {
         return;
     }
@@ -89,11 +88,10 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
             .unwrap_or(root.clone());
         app.act(Action::PromptNewRequest(dir));
     }
-    if pressed(cmd, Key::W) {
-        if let Some(id) = active.clone() {
+    if pressed(cmd, Key::W)
+        && let Some(id) = active.clone() {
             app.act(Action::CloseTab(id));
         }
-    }
     if pressed(cmd, Key::E) {
         app.act(Action::Show(ModalKind::Environments));
     }
@@ -105,11 +103,10 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     } else if pressed(Modifiers::CTRL, Key::Tab) {
         app.act(Action::NextTab(1));
     }
-    if pressed(cmd, Key::L) {
-        if let Some(id) = active.filter(|id| id != RUNNER_TAB) {
+    if pressed(cmd, Key::L)
+        && let Some(id) = active.filter(|id| id != RUNNER_TAB) {
             ctx.memory_mut(|m| m.request_focus(request::url_id(&id)));
         }
-    }
 }
 
 const TAB_H: f32 = 38.0;

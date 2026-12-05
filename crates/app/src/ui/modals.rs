@@ -299,7 +299,12 @@ fn environments(app: &mut App, ctx: &Context, selected: &mut usize) -> Outcome {
                 let file = env.file_path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 let local = file.replace(".yaml", ".local.yaml");
                 let note = if secrets > 0 {
-                    format!("{} Saved to environments/{file}. {secrets} secret value{} go to {local}, which git ignores.", icon::LOCK_SIMPLE, if secrets == 1 { "" } else { "s" })
+                    format!(
+                        "{} Saved to environments/{file}. {secrets} secret value{} {} in {local}, which git ignores.",
+                        icon::LOCK_SIMPLE,
+                        if secrets == 1 { "" } else { "s" },
+                        if secrets == 1 { "is kept" } else { "are kept" }
+                    )
                 } else {
                     format!("{} Saved to environments/{file}. Mark a value secret with the lock to keep it out of git.", icon::INFO)
                 };
@@ -330,7 +335,7 @@ fn meta_tabs(ui: &mut Ui, tab: &mut MetaTab, counts: [usize; 5], with_vars: bool
         (MetaTab::Docs, None, "Docs", counts[4]),
     ];
     let tabs: Vec<_> = all.into_iter().filter(|t| with_vars || !matches!(t.0, MetaTab::Variables | MetaTab::Headers)).collect();
-    widgets::tab_bar(ui, tab, &tabs, |_| {});
+    widgets::tab_bar(ui, tab, &tabs);
     ui.add_space(12.0);
 }
 
@@ -457,11 +462,10 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
         ui.add_space(4.0);
         auth::form_row(ui, "Timeout", |ui| {
             let mut text = s.timeout_ms.to_string();
-            if widgets::text_field(ui, Id::unique("timeout"), &mut text, "30000", 110.0).changed() {
-                if let Ok(v) = text.trim().parse::<u64>() {
+            if widgets::text_field(ui, Id::unique("timeout"), &mut text, "30000", 110.0).changed()
+                && let Ok(v) = text.trim().parse::<u64>() {
                     s.timeout_ms = v.clamp(100, 600_000);
                 }
-            }
             ui.label(RichText::new("ms").color(p.text_faint));
         });
         auth::form_row(ui, "Follow redirects", |ui| {
@@ -470,11 +474,10 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
                 ui.add_space(14.0);
                 ui.label(RichText::new("up to").color(p.text_faint));
                 let mut text = s.max_redirects.to_string();
-                if widgets::text_field(ui, Id::unique("max-redirects"), &mut text, "10", 60.0).changed() {
-                    if let Ok(v) = text.trim().parse::<u32>() {
+                if widgets::text_field(ui, Id::unique("max-redirects"), &mut text, "10", 60.0).changed()
+                    && let Ok(v) = text.trim().parse::<u32>() {
                         s.max_redirects = v.min(50);
                     }
-                }
             }
         });
         auth::form_row(ui, "Verify TLS", |ui| {

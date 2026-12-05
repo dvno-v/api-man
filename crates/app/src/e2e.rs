@@ -1,0 +1,214 @@
+//! End-to-end: drives the app's actions against a real HTTP server on
+//! localhost, through the same runtime, channel, and store the UI uses.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use apiman_core::model::*;
+use apiman_core::store;
+
+use crate::app::{Action, App, Prefs};
+
+/// A tiny server: POST /login returns a token; GET /me needs it.
+fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut headers = Vec::new();
+                let mut length = 0;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let h = h.trim_end().to_string();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                        headers.push((k.to_lowercase(), v.trim().to_string()));
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let auth = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone());
+                let (status, text) = match path.as_str() {
+                    "/login" => (200, r#"{"token":"abc123"}"#.to_string()),
+                    "/me" if auth.as_deref() == Some("Bearer abc123") => (200, r#"{"name":"Ada"}"#.to_string()),
+                    "/me" => (401, r#"{"error":"unauthorized"}"#.to_string()),
+                    _ => (404, "{}".to_string()),
+                };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Not Found",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(start.elapsed() < Duration::from_secs(15), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        app.drain_messages();
+        app.apply_actions();
+    }
+}
+
+fn find(app: &App, name: &str) -> RequestNode {
+    app.ws.as_ref().unwrap().collection.requests().into_iter().find(|r| r.name == name).cloned().unwrap_or_else(|| panic!("no request {name}"))
+}
+
+fn setup(root: &Path, base: &str) -> App {
+    store::init_collection(root, "E2E").unwrap();
+    let env = Environment { name: "Local".into(), file_path: store::new_environment_path(root, "Local"), values: vec![KeyValue::new("base_url", base)], local: false };
+    store::save_environment(&env).unwrap();
+    let mut app = App::new(egui::Context::default(), Prefs::default(), None);
+    app.load_workspace(root.to_path_buf());
+    app
+}
+
+#[test]
+fn create_send_chain_save_rename_run_delete() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("e2e");
+    let mut app = setup(&root, &base);
+    assert_eq!(app.ws.as_ref().unwrap().active_env, "Local");
+
+    // Create and edit "Login", then save it.
+    app.apply(Action::CreateRequest(root.clone(), "Login".into()));
+    app.apply_actions();
+    let login = find(&app, "Login").id;
+    assert_eq!(app.ws.as_ref().unwrap().active.as_deref(), Some(login.as_str()));
+    {
+        let draft = app.ws.as_mut().unwrap().drafts.get_mut(&login).unwrap();
+        draft.method = HttpMethod::Post;
+        draft.url = "{{base_url}}/login".into();
+        draft.body = Body::text(BodyType::Json, "{\"user\":\"ada\"}");
+        draft.scripts.post = "pm.test('logged in', () => pm.response.to.have.status(200));\npm.variables.set('token', pm.response.json().token);".into();
+    }
+    assert!(app.ws.as_ref().unwrap().is_dirty(&login));
+    app.apply(Action::Save(login.clone()));
+    assert!(!app.ws.as_ref().unwrap().is_dirty(&login));
+    let yaml = std::fs::read_to_string(&login).unwrap();
+    assert!(yaml.contains("method: POST"), "{yaml}");
+    assert!(yaml.contains("url: \"{{base_url}}/login\"") || yaml.contains("url: '{{base_url}}/login'") || yaml.contains("{{base_url}}/login"), "{yaml}");
+
+    // Send it: the script's token lands in the session scope.
+    app.apply(Action::Send(login.clone()));
+    assert!(app.ws.as_ref().unwrap().sending.contains_key(&login));
+    wait(&mut app, "login response", |a| a.ws.as_ref().unwrap().results.contains_key(&login));
+    let result = app.ws.as_ref().unwrap().results[&login].clone();
+    assert_eq!(result.error, None);
+    assert_eq!(result.response.as_ref().unwrap().status, 200);
+    assert_eq!(result.tests, vec![TestResult::pass("logged in")]);
+    assert_eq!(app.ws.as_ref().unwrap().runtime.get("token").map(String::as_str), Some("abc123"));
+
+    // A second request uses the token through bearer auth.
+    app.apply(Action::CreateRequest(root.clone(), "Me".into()));
+    let me = find(&app, "Me").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().url = "{{base_url}}/me".into();
+    app.ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().auth = Auth::bearer("{{token}}");
+    app.apply(Action::Send(me.clone()));
+    wait(&mut app, "me response", |a| a.ws.as_ref().unwrap().results.contains_key(&me));
+    assert_eq!(app.ws.as_ref().unwrap().results[&me].response.as_ref().unwrap().status, 200);
+    app.apply(Action::Save(me.clone()));
+
+    // Renaming through the name field renames the file on save, keeping the tab.
+    app.ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().name = "Who am I".into();
+    app.apply(Action::Save(me.clone()));
+    let renamed = find(&app, "Who am I");
+    assert_ne!(renamed.id, me);
+    assert!(!Path::new(&me).exists());
+    assert!(renamed.file_path.exists());
+    assert!(app.ws.as_ref().unwrap().tabs.contains(&renamed.id));
+    assert_eq!(app.ws.as_ref().unwrap().active.as_deref(), Some(renamed.id.as_str()));
+    assert!(app.ws.as_ref().unwrap().results.contains_key(&renamed.id), "the response follows the rename");
+
+    // Run the whole collection with a fresh session: Login first sets the token Me needs.
+    app.ws.as_mut().unwrap().runtime.clear();
+    let options = apiman_core::http::runner::RunOptions { iterations: 2, delay_ms: 0, stop_on_failure: false };
+    app.apply(Action::StartRun(root.clone(), options));
+    wait(&mut app, "run", |a| a.ws.as_ref().unwrap().run.as_ref().is_some_and(|r| r.summary.is_some()));
+    let run = app.ws.as_ref().unwrap().run.as_ref().unwrap();
+    assert_eq!(run.rows.len(), 4);
+    let statuses: Vec<u16> = run.rows.iter().map(|r| r.result.response.as_ref().unwrap().status).collect();
+    assert_eq!(statuses, vec![200, 200, 200, 200], "Login runs before Who am I (sidebar order)");
+    assert_eq!(app.ws.as_ref().unwrap().active.as_deref(), Some(crate::app::RUNNER_TAB));
+
+    // Delete closes the tab and removes the file.
+    app.apply(Action::Delete(renamed.file_path.clone()));
+    assert!(!renamed.file_path.exists());
+    assert!(!app.ws.as_ref().unwrap().tabs.contains(&renamed.id));
+}
+
+#[test]
+fn closing_a_dirty_tab_asks_first_and_cancel_aborts_a_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let mut app = setup(&root, "http://10.255.255.1:9");
+    app.apply(Action::CreateRequest(root.clone(), "Slow".into()));
+    let id = find(&app, "Slow").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/".into();
+
+    app.apply(Action::CloseTab(id.clone()));
+    assert!(matches!(app.modal, Some(crate::app::Modal::Confirm { .. })), "dirty tab asks before closing");
+    assert!(app.ws.as_ref().unwrap().tabs.contains(&id));
+    app.modal = None;
+
+    app.apply(Action::Send(id.clone()));
+    app.apply(Action::Cancel(id.clone()));
+    let ws = app.ws.as_ref().unwrap();
+    assert!(!ws.sending.contains_key(&id));
+    assert_eq!(ws.results[&id].error.as_deref(), Some("Request cancelled"));
+}
+
+#[test]
+fn external_edits_reload_and_keep_unsaved_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("w");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateRequest(root.clone(), "A".into()));
+    app.apply(Action::CreateRequest(root.clone(), "B".into()));
+    let a = find(&app, "A").id;
+    let b = find(&app, "B").id;
+    app.apply(Action::OpenRequest(a.clone()));
+    app.ws.as_mut().unwrap().drafts.get_mut(&a).unwrap().url = "https://unsaved.example".into();
+
+    // Someone edits B on disk (a git pull, an editor) and adds C.
+    let mut on_disk = find(&app, "B");
+    on_disk.url = "https://changed.example".into();
+    store::save_request(&on_disk).unwrap();
+    store::create_request(&root, "C").unwrap();
+    app.refresh();
+
+    let ws = app.ws.as_ref().unwrap();
+    assert_eq!(ws.drafts[&a].url, "https://unsaved.example", "unsaved edit survives");
+    assert_eq!(ws.drafts[&b].url, "https://changed.example", "clean tab picks up the change");
+    assert!(ws.collection.requests().iter().any(|r| r.name == "C"));
+
+    // Deleting an open request's file closes its tab.
+    std::fs::remove_file(&b).unwrap();
+    app.refresh();
+    assert!(!app.ws.as_ref().unwrap().tabs.contains(&b));
+}

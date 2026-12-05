@@ -377,7 +377,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn build_failures_send_nothing() {
         let r = request("x", "{{missing}}/path");
-        let c = collection_of(&[r.clone()]);
+        let c = collection_of(std::slice::from_ref(&r));
         let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &RequestSettings::default(), info()).await;
         assert_eq!(out.result.error.as_deref(), Some("URL has unresolved variable: {{missing}}"));
         assert!(out.result.sent.is_none());

@@ -124,11 +124,10 @@ impl Engine {
         let client = if settings.validate_tls { &self.strict } else { &self.insecure };
 
         let use_jar = settings.cookie_jar && sent.header("cookie").is_none();
-        if use_jar {
-            if let Some(cookies) = Url::parse(&sent.url).ok().and_then(|u| self.cookie_header_for(&u)) {
+        if use_jar
+            && let Some(cookies) = Url::parse(&sent.url).ok().and_then(|u| self.cookie_header_for(&u)) {
                 sent.set_header("Cookie", &cookies);
             }
-        }
 
         let mut current = sent.clone();
         let mut redirects = Vec::new();
@@ -153,8 +152,8 @@ impl Engine {
 
             let status = response.status().as_u16();
             let location = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok());
-            if (300..400).contains(&status) && settings.follow_redirects {
-                if let Some(location) = location {
+            if (300..400).contains(&status) && settings.follow_redirects
+                && let Some(location) = location {
                     if hops >= settings.max_redirects {
                         return Err(RequestError(format!("Too many redirects (stopped after {hops})")));
                     }
@@ -172,7 +171,6 @@ impl Engine {
                     hops += 1;
                     continue;
                 }
-            }
 
             let version = version_text(response.version());
             let headers: Vec<(String, String)> = response

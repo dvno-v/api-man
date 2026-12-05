@@ -396,11 +396,10 @@ impl App {
             next_toast: 0,
             actions: Vec::new(),
         };
-        if let Some(dir) = app.app_state.active_dir.clone() {
-            if Path::new(&dir).is_dir() {
+        if let Some(dir) = app.app_state.active_dir.clone()
+            && Path::new(&dir).is_dir() {
                 app.load_workspace(PathBuf::from(dir));
             }
-        }
         app
     }
 
@@ -418,12 +417,11 @@ impl App {
     }
 
     fn persist_state(&mut self) {
-        if let Some(path) = &self.state_path {
-            if let Err(err) = self.app_state.save_to(path) {
+        if let Some(path) = &self.state_path
+            && let Err(err) = self.app_state.save_to(path) {
                 let path = path.clone();
                 self.toast(ToastKind::Error, err, path.display().to_string());
             }
-        }
     }
 
     // ---------------------------------------------------------------------
@@ -723,28 +721,25 @@ impl App {
                 }
             }
             Action::NextTab(step) => {
-                if let Some(ws) = self.ws.as_mut() {
-                    if !ws.tabs.is_empty() {
+                if let Some(ws) = self.ws.as_mut()
+                    && !ws.tabs.is_empty() {
                         let at = ws.active.as_ref().and_then(|a| ws.tabs.iter().position(|t| t == a)).unwrap_or(0) as i32;
                         let next = (at + step).rem_euclid(ws.tabs.len() as i32) as usize;
                         ws.active = Some(ws.tabs[next].clone());
                     }
-                }
             }
             Action::Save(id) => self.save(&id),
             Action::SaveActive => {
-                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()) {
-                    if id != RUNNER_TAB {
+                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone())
+                    && id != RUNNER_TAB {
                         self.save(&id);
                     }
-                }
             }
             Action::Revert(id) => {
-                if let Some(ws) = self.ws.as_mut() {
-                    if let Some(saved) = ws.saved.get(&id).cloned() {
+                if let Some(ws) = self.ws.as_mut()
+                    && let Some(saved) = ws.saved.get(&id).cloned() {
                         ws.drafts.insert(id, saved);
                     }
-                }
             }
 
             Action::PromptRename { folder, id, name } => {
@@ -871,15 +866,14 @@ impl App {
 
             Action::Send(id) => self.send(&id),
             Action::SendActive => {
-                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()) {
-                    if id != RUNNER_TAB {
+                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone())
+                    && id != RUNNER_TAB {
                         self.send(&id);
                     }
-                }
             }
             Action::Cancel(id) => {
-                if let Some(ws) = self.ws.as_mut() {
-                    if let Some(handle) = ws.sending.remove(&id) {
+                if let Some(ws) = self.ws.as_mut()
+                    && let Some(handle) = ws.sending.remove(&id) {
                         handle.abort();
                         let name = ws.drafts.get(&id).map(|r| r.name.clone()).unwrap_or_default();
                         ws.results.insert(
@@ -887,7 +881,6 @@ impl App {
                             ExecResult { request_id: id, request_name: name, error: Some("Request cancelled".into()), ..ExecResult::default() },
                         );
                     }
-                }
             }
             Action::SetupRun(target) => {
                 let Some(ws) = self.ws.as_ref() else { return };
@@ -1170,11 +1163,10 @@ impl App {
             Ok(moved) => {
                 let was_open = self.ws.as_ref().is_some_and(|ws| ws.tabs.iter().any(|t| t == id));
                 let was_active = self.ws.as_ref().is_some_and(|ws| ws.active.as_deref() == Some(id));
-                if let Some(ws) = self.ws.as_mut() {
-                    if let Some(result) = ws.results.remove(id) {
+                if let Some(ws) = self.ws.as_mut()
+                    && let Some(result) = ws.results.remove(id) {
                         ws.results.insert(moved.id.clone(), result);
                     }
-                }
                 self.close_tab(id);
                 self.refresh();
                 if was_open {

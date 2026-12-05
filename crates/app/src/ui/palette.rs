@@ -158,8 +158,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut state.query)
                         .id(id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::symmetric(4, 12))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 12)))
                         .desired_width(f32::INFINITY)
                         .font(theme::ui_font(15.0))
                         .hint_text(RichText::new("Search requests, environments, and commands…").color(p.text_faint)),

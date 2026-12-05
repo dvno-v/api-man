@@ -62,12 +62,11 @@ fn push(out: &mut Vec<(std::ops::Range<usize>, Tok)>, range: std::ops::Range<usi
     if range.is_empty() {
         return;
     }
-    if let Some(last) = out.last_mut() {
-        if last.1 == tok && last.0.end == range.start {
+    if let Some(last) = out.last_mut()
+        && last.1 == tok && last.0.end == range.start {
             last.0.end = range.end;
             return;
         }
-    }
     out.push((range, tok));
 }
 
@@ -392,8 +391,7 @@ pub fn show(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: 
                 .id(id)
                 .code_editor()
                 .font(theme::mono(size))
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin { left: gutter as i8, right: 10, top: 8, bottom: 8 })
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: gutter as i8, right: 10, top: 8, bottom: 8 }))
                 .desired_width(if wrap { width } else { f32::INFINITY })
                 .desired_rows(1)
                 .min_size(vec2(ui.available_width(), ui.available_height()))

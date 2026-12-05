@@ -240,7 +240,7 @@ pub fn merge_local_environments(envs: Vec<Environment>) -> Vec<Environment> {
         }
     }
 
-    merged.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    merged.sort_by_key(|a| a.name.to_lowercase());
     merged
 }
 

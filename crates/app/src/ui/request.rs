@@ -80,8 +80,12 @@ fn header(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
             TextEdit::singleline(&mut draft.name)
                 .id(name_id)
                 .font(theme::semibold_font(15.0))
-                .frame(if focused { egui::Frame::new().stroke(Stroke::new(1.0, p.focus)).corner_radius(5) } else { egui::Frame::NONE })
-                .margin(egui::Margin::symmetric(4, 3))
+                .frame(
+                    egui::Frame::new()
+                        .stroke(if focused { Stroke::new(1.0, p.focus) } else { Stroke::NONE })
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(5, 3)),
+                )
                 .desired_width(width.clamp(80.0, 420.0)),
         );
         let response = response.on_hover_text("Rename: the file is renamed when you save");
@@ -195,8 +199,7 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
             .scope_builder(egui::UiBuilder::new().max_rect(url_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                 TextEdit::singleline(&mut draft.url)
                     .id(url_id(id))
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(0, 9))
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 9)))
                     .desired_width(url_rect.width())
                     .font(theme::ui_font(13.5))
                     .hint_text(RichText::new("Enter a URL, or paste a cURL command").color(p.text_faint))
@@ -349,13 +352,7 @@ fn tabs(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup) {
         (ReqTab::Tests, None, "Tests", draft.asserts.len()),
         (ReqTab::Docs, None, "Docs", usize::from(!draft.docs.trim().is_empty())),
     ];
-    let body_kind = draft.body.kind;
-    let shown = tab;
-    widgets::tab_bar(ui, &mut tab, &tabs, |ui| match shown {
-        ReqTab::Params | ReqTab::Headers => kv::bulk_toggle(ui, kv_id),
-        ReqTab::Body if matches!(body_kind, BodyType::Form | BodyType::UrlEncoded) => kv::bulk_toggle(ui, kv_id),
-        _ => {}
-    });
+    widgets::tab_bar(ui, &mut tab, &tabs);
     ws.ui.req_tab.insert(id.to_string(), tab);
     ui.add_space(12.0);
 
@@ -520,12 +517,11 @@ fn body(ui: &mut Ui, id: &str, draft: &mut RequestNode, kv_id: Id, lookup: &VarL
         }
         BodyType::Binary => {
             ui.horizontal(|ui| {
-                if widgets::button(ui, Some(icon::FOLDER_OPEN), "Choose file…", Kind::Ghost).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().set_directory(root).pick_file() {
+                if widgets::button(ui, Some(icon::FOLDER_OPEN), "Choose file…", Kind::Ghost).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_directory(root).pick_file() {
                         let stored = path.strip_prefix(root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
                         draft.body.file = stored;
                     }
-                }
                 if draft.body.file.is_empty() {
                     ui.label(RichText::new("No file chosen").color(p.text_faint));
                 } else {

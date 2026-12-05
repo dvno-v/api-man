@@ -71,34 +71,13 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
         (RespTab::Console, None, "Console", result.console.len()),
         (RespTab::Sent, None, "Sent", 0),
     ];
-    let raw = &mut ws.ui.raw;
-    let body_text = response.is_text;
-    let shown = tab;
-    widgets::tab_bar(ui, &mut tab, &tabs, |ui| {
-        if shown != RespTab::Body {
-            return;
-        }
-        if widgets::icon_button(ui, icon::DOWNLOAD_SIMPLE, "Save body to a file").clicked() {
-            actions.push(Action::SaveResponse(id.to_string()));
-        }
-        if body_text {
-            if widgets::icon_button(ui, icon::COPY, "Copy body").clicked() {
-                actions.push(Action::Copy(response.text()));
-            }
-            if widgets::icon_button_sized(ui, icon::TEXT_ALIGN_LEFT, if prefs.wrap_response { "Soft wrap: on" } else { "Soft wrap: off" }, 26.0, prefs.wrap_response).clicked() {
-                prefs.wrap_response = !prefs.wrap_response;
-            }
-            ui.add_space(4.0);
-            if crate::ui::auth::segment(ui, *raw, "Raw").clicked() {
-                *raw = true;
-            }
-            if crate::ui::auth::segment(ui, !*raw, "Pretty").clicked() {
-                *raw = false;
-            }
-        }
-    });
+    widgets::tab_bar(ui, &mut tab, &tabs);
     ws.ui.resp_tab = tab;
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+    if tab == RespTab::Body && !response.body.is_empty() {
+        body_toolbar(ui, id, &response, &mut ws.ui.raw, &mut prefs.wrap_response, actions, &p);
+        ui.add_space(8.0);
+    }
 
     let raw = ws.ui.raw;
     match tab {
@@ -124,6 +103,36 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
         RespTab::Console => scroll(ui, "resp-console", |ui| console_list(ui, result, &p)),
         RespTab::Sent => scroll(ui, "resp-sent", |ui| sent_view(ui, id, result, actions, &p)),
     }
+}
+
+fn body_toolbar(ui: &mut Ui, id: &str, response: &HttpResponse, raw: &mut bool, wrap: &mut bool, actions: &mut Vec<Action>, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if response.is_text {
+            if crate::ui::auth::segment(ui, !*raw, "Pretty").clicked() {
+                *raw = false;
+            }
+            if crate::ui::auth::segment(ui, *raw, "Raw").clicked() {
+                *raw = true;
+            }
+            ui.add_space(6.0);
+        }
+        let ct = response.content_type().unwrap_or("no content type");
+        ui.label(RichText::new(ct).size(11.5).color(p.text_faint));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::icon_button(ui, icon::DOWNLOAD_SIMPLE, "Save body to a file").clicked() {
+                actions.push(Action::SaveResponse(id.to_string()));
+            }
+            if response.is_text {
+                if widgets::icon_button(ui, icon::COPY, "Copy body").clicked() {
+                    actions.push(Action::Copy(response.text()));
+                }
+                if widgets::icon_button_sized(ui, icon::TEXT_ALIGN_LEFT, if *wrap { "Soft wrap: on" } else { "Soft wrap: off" }, 26.0, *wrap).clicked() {
+                    *wrap = !*wrap;
+                }
+            }
+        });
+    });
 }
 
 fn scroll(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {

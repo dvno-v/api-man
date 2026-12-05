@@ -177,26 +177,26 @@ pub fn tab(ui: &mut Ui, glyph: Option<&str>, label: &str, count: usize, active: 
     response
 }
 
-/// A row of tabs over a hairline, as used by every pane.
-pub fn tab_bar<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, tabs: &[(T, Option<&str>, &str, usize)], trailing: impl FnOnce(&mut Ui)) {
+/// A row of tabs over a hairline, as used by every pane. Scrolls sideways
+/// instead of overlapping when the pane is narrow.
+pub fn tab_bar<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, tabs: &[(T, Option<&str>, &str, usize)]) {
     let p = Palette::of(ui.ctx());
     let top = ui.cursor().top();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (value, glyph, label, count) in tabs {
-            if tab(ui, *glyph, label, *count, *current == *value).clicked() {
-                *current = *value;
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_space(8.0);
-            trailing(ui);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().hline(rect.x_range(), top + 34.0 - 0.5, Stroke::new(1.0, p.border));
+    egui::ScrollArea::horizontal()
+        .id_salt(ui.next_auto_id())
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (value, glyph, label, count) in tabs {
+                    if tab(ui, *glyph, label, *count, *current == *value).clicked() {
+                        *current = *value;
+                    }
+                }
+            });
         });
-    });
-    let rect = ui.max_rect();
-    let y = top + 34.0;
-    ui.painter().hline(rect.x_range(), y - 0.5, Stroke::new(1.0, p.border));
 }
 
 /// A small rounded badge.
@@ -346,8 +346,7 @@ pub fn text_field_opts(
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .hint_text(RichText::new(hint_text).color(p.text_faint))
-            .frame(egui::Frame::NONE)
-            .margin(egui::Margin::symmetric(0, 6))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
             .desired_width(width - 18.0)
             .password(password)
             .font(theme::ui_font(13.0));

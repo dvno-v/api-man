@@ -158,11 +158,10 @@ fn build_body(
 ) -> Result<Option<Vec<u8>>, BuildError> {
     let body = &request.body;
     let set_type = |headers: &mut HeaderBag, kind: BodyType| {
-        if let Some(ct) = content_type_for(kind) {
-            if !headers.has("content-type") {
+        if let Some(ct) = content_type_for(kind)
+            && !headers.has("content-type") {
                 headers.set("Content-Type", ct);
             }
-        }
     };
 
     match body.kind {

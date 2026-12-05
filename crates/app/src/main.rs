@@ -10,6 +10,11 @@ mod theme;
 mod ui;
 mod widgets;
 
+#[cfg(test)]
+mod screenshots;
+#[cfg(test)]
+mod e2e;
+
 use app::{App, Prefs};
 
 const PREFS_KEY: &str = "api-man-prefs";
