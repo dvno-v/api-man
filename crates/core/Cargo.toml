@@ -23,6 +23,8 @@ thiserror = "2"
 notify = "9"
 dirs = "7"
 shell-words = "1"
+cookie_store = "0.22"
+mime_guess = "2"
 
 [dev-dependencies]
 tempfile = "3"

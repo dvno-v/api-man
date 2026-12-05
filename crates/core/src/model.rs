@@ -453,10 +453,10 @@ impl Collection {
                 if node.id() == id {
                     return Some(node);
                 }
-                if let TreeNode::Folder(f) = node {
-                    if let Some(found) = walk(&f.children, id) {
-                        return Some(found);
-                    }
+                if let TreeNode::Folder(f) = node
+                    && let Some(found) = walk(&f.children, id)
+                {
+                    return Some(found);
                 }
             }
             None
@@ -720,11 +720,19 @@ pub struct RequestSettings {
     pub max_redirects: u32,
     /// On by default; turn off for self-signed certs in dev environments.
     pub validate_tls: bool,
+    /// Keep cookies from responses and send them back, like a browser (and Postman).
+    pub cookie_jar: bool,
 }
 
 impl Default for RequestSettings {
     fn default() -> Self {
-        RequestSettings { timeout_ms: 30_000, follow_redirects: true, max_redirects: 10, validate_tls: true }
+        RequestSettings {
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            max_redirects: 10,
+            validate_tls: true,
+            cookie_jar: true,
+        }
     }
 }
 

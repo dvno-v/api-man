@@ -13,3 +13,6 @@ dist/
 
 # Rust
 /target/
+
+# Claude Code worktrees
+.claude/worktrees/
