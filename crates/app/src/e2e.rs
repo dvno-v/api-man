@@ -11,7 +11,8 @@ use apiman_core::store;
 
 use crate::app::{Action, App, Prefs};
 
-/// A tiny server: POST /login returns a token; GET /me needs it.
+/// A tiny server: POST /login returns a token; GET /me needs it; /slow
+/// answers like /login after 400 ms.
 pub(crate) fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -42,8 +43,11 @@ pub(crate) fn serve() -> String {
                 reader.read_exact(&mut body).unwrap();
                 let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let auth = headers.iter().find(|(k, _)| k == "authorization").map(|(_, v)| v.clone());
+                if path == "/slow" {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
                 let (status, text) = match path.as_str() {
-                    "/login" => (200, r#"{"token":"abc123"}"#.to_string()),
+                    "/login" | "/slow" => (200, r#"{"token":"abc123"}"#.to_string()),
                     "/me" if auth.as_deref() == Some("Bearer abc123") => (200, r#"{"name":"Ada"}"#.to_string()),
                     "/me" => (401, r#"{"error":"unauthorized"}"#.to_string()),
                     _ => (404, "{}".to_string()),
@@ -236,4 +240,76 @@ fn open_tabs_come_back_and_quit_lists_unsaved_requests() {
 
     app.apply(Action::SaveAll);
     assert!(app.dirty_names().is_empty());
+}
+
+#[test]
+fn renaming_keeps_unsaved_edits_and_a_response_in_flight() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("r");
+    let mut app = setup(&root, &base);
+    app.apply(Action::CreateRequest(root.clone(), "Get users".into()));
+    let id = find(&app, "Get users").id;
+
+    // Same file name ("Get Users" is still get-users.yaml): the edit survives.
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/slow".into();
+    app.apply(Action::RenameRequest(id.clone(), "Get Users".into()));
+    let ws = app.ws.as_ref().unwrap();
+    assert_eq!(ws.drafts[&id].url, "{{base_url}}/slow", "unsaved edit kept");
+    assert_eq!(ws.drafts[&id].name, "Get Users");
+    assert!(ws.is_dirty(&id), "and still unsaved");
+    assert!(std::fs::read_to_string(&id).unwrap().contains("name: Get Users"));
+
+    // Rename while the send is in flight: the response follows the request.
+    app.apply(Action::Send(id.clone()));
+    app.apply(Action::RenameRequest(id.clone(), "List users".into()));
+    let new_id = find(&app, "List users").id;
+    assert_ne!(new_id, id);
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.sending.contains_key(&new_id), "still shown as sending");
+    assert_eq!(ws.active.as_deref(), Some(new_id.as_str()));
+    wait(&mut app, "the slow response", |a| a.ws.as_ref().unwrap().results.contains_key(&new_id));
+    let ws = app.ws.as_ref().unwrap();
+    assert!(!ws.results.contains_key(&id));
+    assert!(ws.sending.is_empty());
+    assert_eq!(ws.results[&new_id].response.as_ref().unwrap().status, 200);
+    assert_eq!(ws.drafts[&new_id].url, "{{base_url}}/slow");
+
+    // Moving it into a folder, unsaved edits and all, keeps its tab in place.
+    app.apply(Action::CreateFolder(root.clone(), "Users".into()));
+    app.apply(Action::OpenRequest(new_id.clone()));
+    let tabs_before = app.ws.as_ref().unwrap().tabs.len();
+    app.apply(Action::MoveRequest(new_id.clone(), root.join("users")));
+    let moved = find(&app, "List users").id;
+    assert!(moved.contains("/users/"), "{moved}");
+    let ws = app.ws.as_ref().unwrap();
+    assert_eq!(ws.tabs.len(), tabs_before);
+    assert_eq!(ws.drafts[&moved].url, "{{base_url}}/slow", "the unsaved edit moved with it");
+    assert!(ws.results.contains_key(&moved));
+}
+
+#[test]
+fn leaving_a_collection_with_unsaved_edits_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a");
+    let other = dir.path().join("b");
+    store::init_collection(&other, "B").unwrap();
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateRequest(root.clone(), "One".into()));
+    let one = find(&app, "One").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&one).unwrap().url = "https://edited".into();
+
+    for leave in [Action::LoadWorkspace(other.clone()), Action::CloseWorkspace, Action::ImportPostman, Action::CreateCollection("C".into())] {
+        app.apply(leave);
+        assert!(matches!(app.modal, Some(crate::app::Modal::Leave { .. })), "asks first");
+        assert_eq!(app.ws.as_ref().unwrap().root(), root.as_path(), "and stays put");
+        app.modal = None;
+    }
+
+    // Discard: the switch happens, and the edit is gone from disk and screen.
+    app.apply(Action::DiscardAll);
+    app.apply(Action::LoadWorkspace(other.clone()));
+    assert_eq!(app.ws.as_ref().unwrap().root(), other.as_path());
+    app.apply(Action::LoadWorkspace(root.clone()));
+    assert_eq!(app.ws.as_ref().unwrap().drafts[&one].url, "");
 }

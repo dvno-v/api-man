@@ -74,6 +74,39 @@ fn dialog<R>(ctx: &Context, id: &str, title: &str, subtitle: &str, width: f32, b
     (response.inner, dismissed)
 }
 
+#[derive(Clone, Copy)]
+enum Choice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Save / Discard / Cancel for unsaved requests. `None` while undecided;
+/// closing the dialog counts as Cancel.
+fn unsaved(ctx: &Context, id: &str, title: &str, names: &[String], save: &str, discard: &str) -> Option<Choice> {
+    let subtitle = match names.len() {
+        1 => format!("\u{201c}{}\u{201d} has unsaved edits.", names[0]),
+        n => format!("{n} requests have unsaved edits: {}.", names.join(", ")),
+    };
+    let (choice, dismissed) = dialog(ctx, id, title, &subtitle, 460.0, |ui| {
+        let mut choice = None;
+        ui.add_space(14.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::button(ui, None, save, Kind::Primary).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                choice = Some(Choice::Save);
+            }
+            if widgets::button(ui, None, discard, Kind::Danger).clicked() {
+                choice = Some(Choice::Discard);
+            }
+            if widgets::button(ui, None, "Cancel", Kind::Ghost).clicked() {
+                choice = Some(Choice::Cancel);
+            }
+        });
+        choice
+    });
+    choice.or(dismissed.then_some(Choice::Cancel))
+}
+
 /// The Cancel / Confirm row at the bottom of a dialog.
 fn buttons(ui: &mut Ui, confirm: &str, kind: Kind, enabled: bool) -> (bool, bool) {
     let mut ok = false;
@@ -144,7 +177,7 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
         Modal::Settings => settings(app, ctx),
         Modal::Snippet { request_id, lang } => snippet(app, ctx, request_id, lang),
         Modal::Cookies => cookies(app, ctx),
-        Modal::Session => session(app, ctx),
+        Modal::Session { rows } => session(app, ctx, rows),
         Modal::RunSetup { target, label, count, iterations, delay, stop_on_failure } => {
             let subtitle = format!("{count} request{} in \u{201c}{label}\u{201d}, in sidebar order.", if *count == 1 { "" } else { "s" });
             let ((ok, cancel), dismissed) = dialog(ctx, "run-setup", "Run requests", &subtitle, 420.0, |ui| {
@@ -190,44 +223,37 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
             });
             if ok || dismissed { Outcome::Close } else { Outcome::Keep }
         }
-        Modal::Quit { names } => {
-            let subtitle = match names.len() {
-                1 => format!("\u{201c}{}\u{201d} has unsaved edits.", names[0]),
-                n => format!("{n} requests have unsaved edits: {}.", names.join(", ")),
-            };
-            #[derive(Clone, Copy)]
-            enum Choice {
-                Save,
-                Discard,
-                Cancel,
+        Modal::Quit { names } => match unsaved(ctx, "quit", "Save before quitting?", names, "Save all and quit", "Quit without saving") {
+            Some(Choice::Save) => {
+                app.act(Action::Quit { save: true });
+                Outcome::Close
             }
-            let (choice, dismissed) = dialog(ctx, "quit", "Save before quitting?", &subtitle, 460.0, |ui| {
-                let mut choice = None;
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::button(ui, None, "Save all and quit", Kind::Primary).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                        choice = Some(Choice::Save);
-                    }
-                    if widgets::button(ui, None, "Quit without saving", Kind::Danger).clicked() {
-                        choice = Some(Choice::Discard);
-                    }
-                    if widgets::button(ui, None, "Cancel", Kind::Ghost).clicked() {
-                        choice = Some(Choice::Cancel);
-                    }
-                });
-                choice
-            });
-            match choice {
+            Some(Choice::Discard) => {
+                app.act(Action::Quit { save: false });
+                Outcome::Close
+            }
+            Some(Choice::Cancel) => Outcome::Close,
+            None => Outcome::Keep,
+        },
+
+        Modal::Leave { names, then } => {
+            let title = match **then {
+                Action::CloseWorkspace => "Save before closing the collection?",
+                _ => "Save before leaving this collection?",
+            };
+            match unsaved(ctx, "leave", title, names, "Save all and continue", "Discard changes") {
                 Some(Choice::Save) => {
-                    app.act(Action::Quit { save: true });
+                    // If a save fails, the drafts stay dirty and this asks again.
+                    app.act(Action::SaveAll);
+                    app.act((**then).clone());
                     Outcome::Close
                 }
                 Some(Choice::Discard) => {
-                    app.act(Action::Quit { save: false });
+                    app.act(Action::DiscardAll);
+                    app.act((**then).clone());
                     Outcome::Close
                 }
                 Some(Choice::Cancel) => Outcome::Close,
-                None if dismissed => Outcome::Close,
                 None => Outcome::Keep,
             }
         }
@@ -649,17 +675,20 @@ fn cookies(app: &mut App, ctx: &Context) -> Outcome {
     if dismissed { Outcome::Close } else { Outcome::Keep }
 }
 
-fn session(app: &mut App, ctx: &Context) -> Outcome {
+fn session(app: &mut App, ctx: &Context, rows: &mut Vec<KeyValue>) -> Outcome {
     let Some(ws) = app.ws.as_mut() else { return Outcome::Close };
+    // A script may set or remove variables while this is open.
+    if rows_to_map(rows) != ws.runtime {
+        sync_session_rows(rows, &ws.runtime);
+    }
     let subtitle = "Set by scripts with pm.variables.set(). They override every other scope and are forgotten when the app closes.";
-    let mut rows: Vec<KeyValue> = ws.runtime.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect();
     let mut changed = false;
     let mut clear = false;
     let (_, dismissed) = dialog(ctx, "session", "Session variables", subtitle, 620.0, |ui| {
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
             let mut opts = kv::KvOptions::new(Id::unique("session-kv"));
             opts.key_hint = "Variable";
-            changed = kv::editor(ui, &mut rows, opts);
+            changed = kv::editor(ui, rows, opts);
         });
         ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -669,10 +698,45 @@ fn session(app: &mut App, ctx: &Context) -> Outcome {
         });
     });
     if changed {
-        ws.runtime = rows_to_map(&rows);
+        ws.runtime = rows_to_map(rows);
     }
     if clear {
         ws.runtime.clear();
+        rows.clear();
     }
     if dismissed { Outcome::Close } else { Outcome::Keep }
+}
+
+/// Brings the dialog's rows up to date with `runtime`, keeping their order
+/// and any rows that are off or unnamed (those aren't in `runtime`).
+fn sync_session_rows(rows: &mut Vec<KeyValue>, runtime: &apiman_core::VarMap) {
+    rows.retain(|r| !r.enabled || r.name.is_empty() || runtime.contains_key(&r.name));
+    for row in rows.iter_mut().filter(|r| r.enabled && !r.name.is_empty()) {
+        if let Some(value) = runtime.get(&row.name) {
+            row.value = value.clone();
+        }
+    }
+    for (name, value) in runtime {
+        if !rows.iter().any(|r| r.enabled && &r.name == name) {
+            rows.push(KeyValue::new(name.clone(), value.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_rows_follow_scripts_but_keep_rows_that_are_off() {
+        let mut rows = vec![KeyValue::new("token", "a"), KeyValue::new("user", "ada"), KeyValue::new("", "half typed")];
+        rows[1].enabled = false;
+        let mut runtime = apiman_core::VarMap::new();
+        runtime.insert("token".into(), "b".into());
+        runtime.insert("id".into(), "7".into());
+        sync_session_rows(&mut rows, &runtime);
+        let view: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.value.as_str(), r.enabled)).collect();
+        assert_eq!(view, [("token", "b", true), ("user", "ada", false), ("", "half typed", true), ("id", "7", true)]);
+        assert_eq!(rows_to_map(&rows), runtime);
+    }
 }

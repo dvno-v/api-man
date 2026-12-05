@@ -126,11 +126,16 @@ pub enum Modal {
     Settings,
     Snippet { request_id: String, lang: codegen::SnippetLang },
     Cookies,
-    Session,
+    /// The dialog's own rows, so unticking or clearing one doesn't make it
+    /// vanish: only enabled, named rows are in effect.
+    Session { rows: Vec<KeyValue> },
     RunSetup { target: PathBuf, label: String, count: usize, iterations: String, delay: String, stop_on_failure: bool },
     ImportReport { title: String, lines: Vec<String> },
     Shortcuts,
     Quit { names: Vec<String> },
+    /// Unsaved edits would be lost by `then` (switching or closing the
+    /// collection): save them, discard them, or stay.
+    Leave { names: Vec<String>, then: Box<Action> },
 }
 
 /// One finished row in the runner.
@@ -171,6 +176,9 @@ pub struct WorkspaceUi {
     pub raw: bool,
     /// Request whose URL field should take focus next frame (just created).
     pub focus_url: Option<String>,
+    /// A request whose URL lost focus to a click: its query moves into
+    /// Params next frame, once the click has landed.
+    pub move_query: Option<String>,
     /// Display form of each response body, computed once per response.
     pub body_views: HashMap<String, BodyViewCache>,
     pub send_started: HashMap<String, Instant>,
@@ -203,11 +211,65 @@ pub struct Workspace {
     pub meta_save_at: Option<Instant>,
     /// Environments edited in the modal, saved after a pause.
     pub env_save_at: Option<Instant>,
+    /// Old id -> new id for requests renamed or moved, so a response that
+    /// was in flight still lands on the request.
+    pub forwarded: HashMap<String, String>,
 }
 
 impl Workspace {
     pub fn root(&self) -> &Path {
         &self.collection.root_dir
+    }
+
+    /// The id a request has now, following renames and moves.
+    pub fn resolve(&self, id: &str) -> String {
+        let mut id = id.to_string();
+        for _ in 0..32 {
+            match self.forwarded.get(&id) {
+                Some(next) => id = next.clone(),
+                None => break,
+            }
+        }
+        id
+    }
+
+    /// Moves everything kept under a request's id to its new id after its
+    /// file was renamed or moved: the tab, the drafts, the response, a send
+    /// in flight, and the runner's rows.
+    pub fn rekey(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        for tab in self.tabs.iter_mut() {
+            if tab == old {
+                *tab = new.to_string();
+            }
+        }
+        if self.active.as_deref() == Some(old) {
+            self.active = Some(new.to_string());
+        }
+        fn rename_key<V>(map: &mut HashMap<String, V>, old: &str, new: &str) {
+            if let Some(v) = map.remove(old) {
+                map.insert(new.to_string(), v);
+            }
+        }
+        rename_key(&mut self.drafts, old, new);
+        rename_key(&mut self.saved, old, new);
+        rename_key(&mut self.results, old, new);
+        rename_key(&mut self.sending, old, new);
+        rename_key(&mut self.ui.send_started, old, new);
+        rename_key(&mut self.ui.body_views, old, new);
+        if let Some(result) = self.results.get_mut(new) {
+            result.request_id = new.to_string();
+        }
+        if let Some(run) = self.run.as_mut() {
+            for row in run.rows.iter_mut().filter(|r| r.result.request_id == old) {
+                row.result.request_id = new.to_string();
+            }
+        }
+        // The new id is live again if this undoes an earlier rename.
+        self.forwarded.remove(new);
+        self.forwarded.insert(old.to_string(), new.to_string());
     }
 
     pub fn is_dirty(&self, id: &str) -> bool {
@@ -274,6 +336,8 @@ pub enum Action {
     /// Close the window; `save` writes unsaved edits first.
     Quit { save: bool },
     Revert(String),
+    /// Throw away every unsaved edit.
+    DiscardAll,
 
     PromptRename { folder: bool, id: String, name: String },
     CollapseAll,
@@ -453,9 +517,13 @@ impl App {
                 }
                 Msg::Sent { root, id, result, changes } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
+                    let id = ws.resolve(&id);
                     ws.sending.remove(&id);
+                    ws.ui.send_started.remove(&id);
                     apply_changes(&mut ws.runtime, changes);
-                    ws.results.insert(id, *result);
+                    let mut result = *result;
+                    result.request_id = id.clone();
+                    ws.results.insert(id, result);
                 }
                 Msg::Run { root, event } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
@@ -463,8 +531,17 @@ impl App {
                     match event {
                         RunEvent::Started { name, .. } => run.current = Some(name),
                         RunEvent::Finished { iteration, result, .. } => {
-                            ws.results.insert(result.request_id.clone(), (*result).clone());
-                            run.rows.push(RunRow { iteration, result: *result });
+                            let mut result = *result;
+                            let mut id = result.request_id.clone();
+                            for _ in 0..32 {
+                                match ws.forwarded.get(&id) {
+                                    Some(next) => id = next.clone(),
+                                    None => break,
+                                }
+                            }
+                            result.request_id = id.clone();
+                            ws.results.insert(id, result.clone());
+                            run.rows.push(RunRow { iteration, result });
                         }
                     }
                 }
@@ -578,6 +655,7 @@ impl App {
             ui: WorkspaceUi::default(),
             meta_save_at: None,
             env_save_at: None,
+            forwarded: HashMap::new(),
         });
         self.modal = None;
 
@@ -608,6 +686,14 @@ impl App {
     }
 
     /// Requests with unsaved edits, by name.
+    /// Where a new request goes: next to the request on screen, else the
+    /// collection's top level.
+    pub fn new_request_dir(&self) -> Option<PathBuf> {
+        let ws = self.ws.as_ref()?;
+        let beside = ws.active.as_deref().filter(|id| *id != RUNNER_TAB).and_then(|id| Path::new(id).parent()).map(Path::to_path_buf);
+        Some(beside.unwrap_or_else(|| ws.root().to_path_buf()))
+    }
+
     pub fn dirty_names(&self) -> Vec<String> {
         let Some(ws) = self.ws.as_ref() else { return Vec::new() };
         ws.tabs.iter().filter(|id| ws.is_dirty(id)).filter_map(|id| ws.drafts.get(id).map(|d| d.name.clone())).collect()
@@ -681,10 +767,18 @@ impl App {
     }
 
     pub fn apply(&mut self, action: Action) {
+        // Leaving the collection drops its drafts, so ask first.
+        if matches!(action, Action::LoadWorkspace(_) | Action::CreateCollection(_) | Action::ImportPostman | Action::CloseWorkspace) {
+            let names = self.dirty_names();
+            if !names.is_empty() {
+                self.modal = Some(Modal::Leave { names, then: Box::new(action) });
+                return;
+            }
+        }
         match action {
             Action::OpenCollectionDialog => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Open a collection folder").pick_folder() {
-                    self.load_workspace(dir);
+                    self.act(Action::LoadWorkspace(dir));
                 }
             }
             Action::NewCollection => {
@@ -724,6 +818,7 @@ impl App {
             }
             Action::CloseWorkspace => {
                 self.flush_now();
+                self.remember_tabs();
                 self.ws = None;
                 self.app_state.active_dir = None;
                 self.persist_state();
@@ -798,6 +893,15 @@ impl App {
                 }
                 self.quit_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Action::DiscardAll => {
+                if let Some(ws) = self.ws.as_mut() {
+                    for id in ws.tabs.clone() {
+                        if let Some(saved) = ws.saved.get(&id).cloned() {
+                            ws.drafts.insert(id, saved);
+                        }
+                    }
+                }
             }
             Action::Revert(id) => {
                 if let Some(ws) = self.ws.as_mut()
@@ -1117,7 +1221,10 @@ impl App {
             ModalKind::Collection => Modal::Collection { tab: MetaTab::Variables },
             ModalKind::Settings => Modal::Settings,
             ModalKind::Cookies => Modal::Cookies,
-            ModalKind::Session => Modal::Session,
+            ModalKind::Session => {
+                let rows = self.ws.as_ref().map(|ws| ws.runtime.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect()).unwrap_or_default();
+                Modal::Session { rows }
+            }
             ModalKind::Shortcuts => Modal::Shortcuts,
             ModalKind::Snippet => {
                 let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()).filter(|id| id != RUNNER_TAB) else { return };
@@ -1197,48 +1304,32 @@ impl App {
             let mut draft = if was_dirty { current } else { renamed.clone() };
             draft.name = name.to_string();
             draft.set_path(renamed.file_path.clone());
-            for tab in ws.tabs.iter_mut() {
-                if tab == id {
-                    *tab = new_id.clone();
-                }
-            }
-            if ws.active.as_deref() == Some(id) {
-                ws.active = Some(new_id.clone());
-            }
-            if ws.drafts.remove(id).is_some() {
+            let open = ws.drafts.contains_key(id);
+            ws.rekey(id, &new_id);
+            if open {
                 ws.drafts.insert(new_id.clone(), draft);
                 ws.saved.insert(new_id.clone(), renamed);
-            }
-            ws.saved.remove(id);
-            if let Some(result) = ws.results.remove(id) {
-                ws.results.insert(new_id.clone(), result);
             }
         }
         self.refresh();
     }
 
     fn move_request(&mut self, id: &str, dir: &Path) {
-        let Some(request) = self.ws.as_ref().and_then(|ws| ws.collection.find_request(id).cloned()) else { return };
-        if self.ws.as_ref().is_some_and(|ws| ws.is_dirty(id)) {
-            self.error("Save or revert the request before moving it");
-            return;
-        }
-        match store::move_request(&request, dir) {
+        let Some(ws) = self.ws.as_ref() else { return };
+        // Move what is on disk, so unsaved edits stay unsaved, as with a rename.
+        let Some(on_disk) = ws.saved.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned()) else { return };
+        let draft = ws.drafts.get(id).cloned();
+        match store::move_request(&on_disk, dir) {
             Ok(moved) => {
-                let was_open = self.ws.as_ref().is_some_and(|ws| ws.tabs.iter().any(|t| t == id));
-                let was_active = self.ws.as_ref().is_some_and(|ws| ws.active.as_deref() == Some(id));
-                if let Some(ws) = self.ws.as_mut()
-                    && let Some(result) = ws.results.remove(id) {
-                        ws.results.insert(moved.id.clone(), result);
-                    }
-                self.close_tab(id);
-                self.refresh();
-                if was_open {
-                    self.open_request(&moved.id);
-                    if !was_active {
-                        // Opening made it active; that's fine for a move the user just did.
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.rekey(id, &moved.id);
+                    if let Some(mut draft) = draft {
+                        draft.set_path(moved.file_path.clone());
+                        ws.drafts.insert(moved.id.clone(), draft);
+                        ws.saved.insert(moved.id.clone(), moved.clone());
                     }
                 }
+                self.refresh();
             }
             Err(e) => self.error(e.0),
         }

@@ -84,15 +84,10 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     } else if pressed(cmd, Key::S) {
         app.act(Action::SaveActive);
     }
-    if pressed(cmd, Key::N) {
-        // New requests go next to the one being looked at.
-        let dir = active
-            .as_deref()
-            .filter(|id| *id != RUNNER_TAB)
-            .and_then(|id| std::path::Path::new(id).parent().map(|p| p.to_path_buf()))
-            .unwrap_or(root.clone());
-        app.act(Action::PromptNewRequest(dir));
-    }
+    if pressed(cmd, Key::N)
+        && let Some(dir) = app.new_request_dir() {
+            app.act(Action::PromptNewRequest(dir));
+        }
     if pressed(cmd, Key::W)
         && let Some(id) = active.clone() {
             app.act(Action::CloseTab(id));

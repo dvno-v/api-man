@@ -58,7 +58,8 @@ fn entries(app: &App) -> Vec<Entry> {
     if let Some(ws) = app.ws.as_ref() {
         requests(&ws.collection.children, "", &mut out);
         let root = ws.root().to_path_buf();
-        out.push(cmd(icon::PLUS, "New request", "Ctrl+N", Action::PromptNewRequest(root.clone())));
+        let beside = app.new_request_dir().unwrap_or_else(|| root.clone());
+        out.push(cmd(icon::PLUS, "New request", "Ctrl+N", Action::PromptNewRequest(beside)));
         out.push(cmd(icon::FOLDER_PLUS, "New folder", "", Action::PromptNewFolder(root.clone())));
         out.push(cmd(icon::PLAY, "Run collection", "Ctrl+Shift+Enter", Action::SetupRun(root.clone())));
         if ws.run.is_some() {

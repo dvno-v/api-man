@@ -343,3 +343,98 @@ fn every_plus_and_folder_button_works_with_a_real_click() {
     press_release(&mut h, at, egui::PointerButton::Primary);
     assert_eq!(prompt(&h), "New request");
 }
+
+#[test]
+fn leave_dialog_buttons_cancel_save_and_discard() {
+    let fx = fixture("http://localhost:1");
+    let mut h = harness(&fx.root);
+    let me = id_of(&h, "Who am I");
+    click(&mut h, Role::TreeItem, "Who am I");
+    h.state_mut().ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().url = "https://edited".into();
+
+    h.state_mut().act(crate::app::Action::CloseWorkspace);
+    step(&mut h);
+    click(&mut h, Role::Button, "Cancel");
+    assert!(h.state().modal.is_none());
+    assert_eq!(h.state().ws.as_ref().unwrap().drafts[&me].url, "https://edited", "Cancel keeps everything");
+
+    h.state_mut().act(crate::app::Action::CloseWorkspace);
+    step(&mut h);
+    click(&mut h, Role::Button, "Save all and continue");
+    assert!(h.state().ws.is_none(), "closed");
+    assert!(std::fs::read_to_string(&me).unwrap().contains("https://edited"), "after saving");
+}
+
+#[test]
+fn clicking_the_blank_params_row_right_after_typing_a_query_adds_a_row() {
+    let fx = fixture("http://localhost:1");
+    let mut h = harness(&fx.root);
+    let me = id_of(&h, "Who am I");
+    click(&mut h, Role::TreeItem, "Who am I");
+    type_into(&mut h, crate::ui::request::url_id(&me), "?q=1");
+
+    // The click that takes focus from the URL lands on the blank row.
+    let blank = h.get(by().predicate(|n| n.placeholder() == Some("Add a query parameter"))).rect().center();
+    press_release(&mut h, blank, egui::PointerButton::Primary);
+    h.event(egui::Event::Text("limit".into()));
+    step(&mut h);
+    let pairs: Vec<_> = h.state().ws.as_ref().unwrap().drafts[&me].params.iter().map(|p| (p.name.clone(), p.value.clone())).collect();
+    assert_eq!(pairs, [("q".to_string(), "1".to_string()), ("limit".to_string(), String::new())]);
+}
+
+#[test]
+fn enter_in_the_name_field_renames_without_saving_other_edits() {
+    let fx = fixture("http://localhost:1");
+    let mut h = harness(&fx.root);
+    let me = id_of(&h, "Who am I");
+    click(&mut h, Role::TreeItem, "Who am I");
+    h.state_mut().ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().url = "https://unsaved".into();
+    h.state_mut().ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().name = "Profile".into();
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("name", me.as_str()))));
+    step(&mut h);
+    h.key_press(Key::Enter);
+    step(&mut h);
+    let ws = h.state().ws.as_ref().unwrap();
+    let id = ws.active.clone().unwrap();
+    assert!(id.ends_with("profile.yaml"), "{id}");
+    let yaml = std::fs::read_to_string(&id).unwrap();
+    assert!(yaml.contains("name: Profile") && !yaml.contains("unsaved"), "{yaml}");
+    assert_eq!(ws.drafts[&id].url, "https://unsaved");
+    assert!(ws.is_dirty(&id), "the URL edit is still unsaved");
+}
+
+#[test]
+fn session_dialog_unticking_keeps_the_row() {
+    let fx = fixture("http://localhost:1");
+    let mut h = harness(&fx.root);
+    h.state_mut().ws.as_mut().unwrap().runtime.insert("token".into(), "abc".into());
+    h.state_mut().act(crate::app::Action::Show(crate::app::ModalKind::Session));
+    step(&mut h);
+    let at = h.get_all_by_role(Role::CheckBox).next().unwrap().rect().center();
+    press_release(&mut h, at, egui::PointerButton::Primary);
+    assert!(h.state().ws.as_ref().unwrap().runtime.is_empty(), "off means not in effect");
+    let Some(crate::app::Modal::Session { rows }) = &h.state().modal else { panic!("dialog closed") };
+    assert_eq!(rows.len(), 1, "but the row stays, to turn back on");
+    assert!(!rows[0].enabled);
+    let at = h.get_all_by_role(Role::CheckBox).next().unwrap().rect().center();
+    press_release(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(h.state().ws.as_ref().unwrap().runtime.get("token").map(String::as_str), Some("abc"));
+}
+
+#[test]
+fn palette_new_request_goes_next_to_the_open_request_like_ctrl_n() {
+    let fx = fixture("http://localhost:1");
+    let users = store::create_folder(&fx.root, "Users").unwrap();
+    store::create_request(&users, "List users").unwrap();
+    let mut h = harness(&fx.root);
+    h.state_mut().refresh();
+    step(&mut h);
+    click(&mut h, Role::TreeItem, "List users");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    step(&mut h);
+    h.event(egui::Event::Text("new request".into()));
+    step(&mut h);
+    h.key_press(Key::Enter);
+    step(&mut h);
+    assert!(matches!(&h.state().modal, Some(crate::app::Modal::Prompt { then: crate::app::PromptThen::NewRequest(dir), .. }) if *dir == users));
+}

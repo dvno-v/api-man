@@ -17,6 +17,12 @@ pub fn url_id(request_id: &str) -> Id {
     Id::unique(("url", request_id))
 }
 
+/// The key/value table on one of a request's tabs; its cells are
+/// `.with(("k", row))` and `.with(("v", row))`.
+pub fn kv_id(request_id: &str, tab: ReqTab) -> Id {
+    Id::unique(("kv", request_id, tab_key(tab)))
+}
+
 pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
     let p = Palette::of(ui.ctx());
     let split = app.prefs.split;
@@ -63,6 +69,7 @@ fn header(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
     let App { ws, actions, .. } = app;
     let Some(ws) = ws.as_mut() else { return };
     let dirty = ws.is_dirty(id);
+    let saved_name = ws.saved.get(id).map(|s| s.name.clone());
     let mut crumbs: Vec<String> = vec![ws.collection.name.clone()];
     crumbs.extend(ws.collection.ancestors(id).iter().map(|f| f.name.clone()));
     let Some(draft) = ws.drafts.get_mut(id) else { return };
@@ -88,12 +95,16 @@ fn header(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
                 )
                 .desired_width(width.clamp(80.0, 420.0)),
         );
-        let response = response.on_hover_text("Rename: the file is renamed when you save");
+        let response = response.on_hover_text("Rename: press Enter to rename the file");
         if response.hovered() && !focused {
             ui.painter().rect_stroke(response.rect, CornerRadius::same(5), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         }
-        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && dirty {
-            actions.push(Action::Save(id.to_string()));
+        // Enter renames the file now, leaving other unsaved edits unsaved.
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let name = draft.name.trim().to_string();
+            if !name.is_empty() && saved_name.as_deref() != Some(name.as_str()) {
+                actions.push(Action::RenameRequest(id.to_string(), name));
+            }
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -144,6 +155,27 @@ pub fn split_query(url: &str) -> Option<(String, Vec<KeyValue>)> {
 fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette) {
     let App { ws, actions, .. } = app;
     let Some(ws) = ws.as_mut() else { return };
+    // A URL that lost focus to a click last frame: move its query into
+    // Params now, whichever request is on screen.
+    if let Some(pending) = ws.ui.move_query.take()
+        && let Some(draft) = ws.drafts.get_mut(&pending) {
+        let before = draft.params.len();
+        move_query_to_params(draft);
+        let after = draft.params.len();
+        // If the click that took focus from the URL went to the Params
+        // table's blank row, the rows just added pushed it down: follow
+        // it, or the typing would land in one of the new rows.
+        if pending == id && after != before {
+            let table = kv_id(id, ReqTab::Params);
+            ui.memory_mut(|m| {
+                for cell in ["k", "v"] {
+                    if m.has_focus(table.with((cell, before))) {
+                        m.request_focus(table.with((cell, after)));
+                    }
+                }
+            });
+        }
+    }
     let sending = ws.sending.contains_key(id);
     let focus_url = ws.ui.focus_url.as_deref() == Some(id);
     if focus_url {
@@ -221,8 +253,12 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
             actions.push(Action::ImportCurl(id.to_string(), command));
         }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if response.lost_focus() {
+        if enter {
             move_query_to_params(draft);
+        } else if response.lost_focus() {
+            // Not now: the press that took focus is still landing, and new
+            // rows would shift the Params table under the pointer.
+            ws.ui.move_query = Some(id.to_string());
         }
         if enter && !sending {
             actions.push(Action::Send(id.to_string()));
@@ -250,13 +286,21 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
 /// Moves a query string typed into the URL into the Params table, so each
 /// parameter can be toggled and edited on its own.
 fn move_query_to_params(draft: &mut RequestNode) {
-    if let Some((base, rows)) = split_query(&draft.url) {
-        draft.url = base;
-        for row in rows {
-            match draft.params.iter_mut().find(|p| p.name == row.name && p.enabled) {
-                Some(existing) => existing.value = row.value,
-                None => draft.params.push(row),
+    let Some((base, rows)) = split_query(&draft.url) else { return };
+    draft.url = base;
+    // A key already in the table takes the new value. Each existing row
+    // matches once, and rows added here never match, so a repeated key
+    // (tag=a&tag=b) stays repeated.
+    let existing = draft.params.len();
+    let mut matched = vec![false; existing];
+    for row in rows {
+        let hit = (0..existing).find(|&i| !matched[i] && draft.params[i].enabled && draft.params[i].name == row.name);
+        match hit {
+            Some(i) => {
+                matched[i] = true;
+                draft.params[i].value = row.value;
             }
+            None => draft.params.push(row),
         }
     }
 }
@@ -344,7 +388,7 @@ fn tabs(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup) {
     let scripts = usize::from(!draft.scripts.pre.trim().is_empty()) + usize::from(!draft.scripts.post.trim().is_empty());
     let body_count = usize::from(draft.body.kind != BodyType::None);
     let auth_count = usize::from(!matches!(draft.auth.kind, AuthType::None | AuthType::Inherit));
-    let kv_id = Id::unique(("kv", id, tab_key(tab)));
+    let kv_id = kv_id(id, tab);
     let tabs = [
         (ReqTab::Params, None, "Params", enabled(&draft.params)),
         (ReqTab::Headers, None, "Headers", enabled(&draft.headers)),
@@ -682,6 +726,21 @@ mod tests {
         let pretty = beautify_json("{\"id\":{{id}},\"name\":\"{{name}}\"}").unwrap();
         assert_eq!(pretty, "{\n  \"id\": {{id}},\n  \"name\": \"{{name}}\"\n}");
         assert!(beautify_json("{nope").is_none());
+    }
+
+    #[test]
+    fn a_repeated_query_key_stays_repeated() {
+        let mut r = RequestNode::new("r", "/tmp/r.yaml".into());
+        r.url = "https://x.dev/items?tag=a&tag=b&ids[]=1&ids[]=2".into();
+        move_query_to_params(&mut r);
+        let pairs: Vec<_> = r.params.iter().map(|p| (p.name.as_str(), p.value.as_str())).collect();
+        assert_eq!(pairs, [("tag", "a"), ("tag", "b"), ("ids[]", "1"), ("ids[]", "2")]);
+
+        // Against existing rows: each one matches once, the rest are added.
+        r.url = "https://x.dev/items?tag=c&tag=d&tag=e".into();
+        move_query_to_params(&mut r);
+        let tags: Vec<_> = r.params.iter().filter(|p| p.name == "tag").map(|p| p.value.as_str()).collect();
+        assert_eq!(tags, ["c", "d", "e"]);
     }
 
     #[test]

@@ -95,7 +95,7 @@ unchanged.
 - **Interface**: tabs with unsaved markers, a command palette (`Ctrl+K`) to jump to any request or
   action, drag a request onto a folder to move it, right-click menus, side-by-side or stacked
   panes, and light and dark themes that follow the system by default. Open tabs come back when you
-  reopen a collection, and quitting with unsaved edits asks first.
+  reopen a collection, and quitting or switching collections with unsaved edits asks first.
 
 ### Postman compatibility
 
