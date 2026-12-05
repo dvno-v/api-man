@@ -100,6 +100,34 @@ fn entries(app: &App) -> Vec<Entry> {
     out
 }
 
+/// Orders entries for `query`: `(score, index into entries)`, best first.
+///
+/// With no query: requests in tree order, then commands. Otherwise the name
+/// counts most, and path and URL only break ties. Commands outrank requests
+/// that match equally well, and keep their listed order among themselves,
+/// so "new request" means the command even while a request is still
+/// called "New Request".
+fn rank(all: &[Entry], query: &str) -> Vec<(f32, usize)> {
+    let mut ranked: Vec<(f32, usize)> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            if query.is_empty() {
+                return Some((0.0, i));
+            }
+            let score = match e {
+                Entry::Request { .. } => fuzzy::score(e.label(), query).map(|s| s + 10.0).or_else(|| fuzzy::score(&e.text(), query)),
+                // The length bonus is at most 4, so +14 puts a command above
+                // any request in the same tier, and never across tiers.
+                _ => fuzzy::score_any_length(e.label(), query).map(|s| s + 14.0).or_else(|| fuzzy::score_any_length(&e.text(), query)),
+            };
+            score.map(|s| (s, i))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked
+}
+
 pub fn show(app: &mut App, ctx: &Context) {
     if app.palette.is_none() {
         return;
@@ -108,22 +136,8 @@ pub fn show(app: &mut App, ctx: &Context) {
     let all = entries(app);
     let Some(state) = app.palette.as_mut() else { return };
 
-    // Rank: with no query, requests in tree order then commands.
     let query = state.query.trim().to_string();
-    let mut ranked: Vec<(f32, usize)> = all
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| {
-            if query.is_empty() {
-                return Some((0.0, i));
-            }
-            // The name counts most; path and URL only break ties.
-            let name = fuzzy::score(e.label(), &query).map(|s| s + 10.0);
-            let rest = fuzzy::score(&e.text(), &query);
-            name.or(rest).map(|s| (s, i))
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut ranked = rank(&all, &query);
     ranked.truncate(60);
 
     let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
@@ -300,4 +314,41 @@ fn entry_row(ui: &mut Ui, entry: &Entry, selected: bool, p: &Palette) -> egui::R
         }
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(name: &str, path: &str) -> Entry {
+        Entry::Request { id: name.into(), method: HttpMethod::Get, name: name.into(), path: path.into(), url: String::new() }
+    }
+
+    fn command(label: &str) -> Entry {
+        Entry::Command { glyph: "", label: label.into(), keys: "", action: Action::CollapseAll }
+    }
+
+    fn top(all: &[Entry], query: &str) -> String {
+        rank(all, query).first().map(|r| all[r.1].label().to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn commands_win_ties_with_requests() {
+        let all = [request("New Request", ""), request("asd", "New Folder"), command("New request"), command("New folder")];
+        for q in ["new request", "new req", "New Request", "new"] {
+            let first = rank(&all, q)[0].1;
+            assert!(matches!(all[first], Entry::Command { .. }), "{q:?} picked {}", all[first].label());
+        }
+        assert_eq!(top(&all, "new"), "New request", "listed order, not length, decides between commands");
+        assert_eq!(top(&all, "new f"), "New folder");
+    }
+
+    #[test]
+    fn requests_still_come_first_when_they_match_better() {
+        let all = [request("Create user", "Users"), request("Update pet", ""), command("Cookies"), command("Open collection folder")];
+        assert_eq!(top(&all, "create user"), "Create user");
+        assert_eq!(top(&all, "pet"), "Update pet");
+        assert_eq!(top(&all, "users"), "Create user", "found by its folder");
+        assert_eq!(top(&all, "cook"), "Cookies");
+    }
 }

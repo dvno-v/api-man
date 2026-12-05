@@ -208,3 +208,35 @@ fn palette_dialogs_and_context_menu() {
     assert!(!Path::new(&me).exists());
     assert!(!h.state().ws.as_ref().unwrap().tabs.contains(&me));
 }
+
+#[test]
+fn palette_new_request_makes_a_new_one_even_beside_a_default_named_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fresh");
+    store::init_collection(&root, "My API").unwrap();
+    let mut h = harness(&root);
+    // The + button's default name is "New Request", which the palette used to
+    // pick over the "New request" command, reopening the current request.
+    h.get_by_role_and_label(Role::Button, "New request (Ctrl+N)").click();
+    step(&mut h);
+    h.key_press(Key::Enter);
+    step(&mut h);
+    let first = h.state().ws.as_ref().unwrap().active.clone().unwrap();
+
+    for (n, query) in ["new request", "new req", "new"].into_iter().enumerate() {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+        step(&mut h);
+        h.event(egui::Event::Text(query.into()));
+        step(&mut h);
+        h.key_press(Key::Enter);
+        step(&mut h);
+        assert!(matches!(&h.state().modal, Some(crate::app::Modal::Prompt { title, .. }) if title == "New request"), "{query:?}");
+        h.event(egui::Event::Text(format!("Made {n}")));
+        h.key_press(Key::Enter);
+        step(&mut h);
+        let ws = h.state().ws.as_ref().unwrap();
+        let active = ws.active.clone().unwrap();
+        assert_ne!(active, first, "{query:?}");
+        assert_eq!(ws.drafts[&active].name, format!("Made {n}"));
+    }
+}
