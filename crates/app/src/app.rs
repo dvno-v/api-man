@@ -1,0 +1,1441 @@
+//! Application state and everything that changes it.
+//!
+//! The collection on disk is the source of truth. This holds the loaded copy
+//! plus what only exists while the app is open: open tabs, unsaved edits, the
+//! last response per request, session variables, and runs in flight.
+//!
+//! Drawing code never mutates state directly in the middle of a frame where
+//! that would fight the borrow checker; it queues an [`Action`] instead, and
+//! [`App::apply`] runs them after the frame is drawn.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use apiman_core::http::engine::Engine;
+use apiman_core::http::runner::{self, RunEvent, RunOptions, RunSummary};
+use apiman_core::model::*;
+use apiman_core::scripting::ScriptInfo;
+use apiman_core::state::AppState;
+use apiman_core::store::{self, schema::CollectionMeta, schema::FolderMeta};
+use apiman_core::{codegen, postman, watcher};
+
+use crate::theme::ThemeChoice;
+
+/// The tab id of the collection runner, which lives in the tab strip.
+pub const RUNNER_TAB: &str = "::runner";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Split {
+    #[default]
+    Columns,
+    Rows,
+}
+
+/// Per-machine preferences, stored by eframe, never in a collection.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub theme: ThemeChoice,
+    pub split: Split,
+    pub wrap_response: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { theme: ThemeChoice::System, split: Split::Columns, wrap_response: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReqTab {
+    #[default]
+    Params,
+    Headers,
+    Body,
+    Auth,
+    Scripts,
+    Tests,
+    Docs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RespTab {
+    #[default]
+    Body,
+    Headers,
+    Cookies,
+    Tests,
+    Console,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: String,
+    pub detail: String,
+    pub born: Instant,
+}
+
+/// What a confirmed text prompt does with the entered value.
+#[derive(Clone, Debug)]
+pub enum PromptThen {
+    NewRequest(PathBuf),
+    NewFolder(PathBuf),
+    RenameRequest(String),
+    RenameFolder(String),
+    NewEnvironment,
+    RenameEnvironment(usize),
+    NewCollection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetaTab {
+    #[default]
+    Variables,
+    Headers,
+    Auth,
+    Scripts,
+    Docs,
+}
+
+/// The one overlay on screen, if any.
+pub enum Modal {
+    Prompt { title: String, message: String, value: String, confirm: String, then: PromptThen },
+    Confirm { title: String, message: String, confirm: String, danger: bool, then: Box<Action> },
+    Environments { selected: usize },
+    Collection { tab: MetaTab },
+    Folder { tab: MetaTab, draft: Box<FolderNode> },
+    Settings,
+    Snippet { request_id: String, lang: codegen::SnippetLang },
+    Cookies,
+    Session,
+    RunSetup { target: PathBuf, label: String, count: usize, iterations: String, delay: String, stop_on_failure: bool },
+    ImportReport { title: String, lines: Vec<String> },
+    Shortcuts,
+}
+
+/// One finished row in the runner.
+pub struct RunRow {
+    pub iteration: usize,
+    pub result: ExecResult,
+}
+
+pub struct RunState {
+    pub target: PathBuf,
+    pub label: String,
+    pub options: RunOptions,
+    /// Requests per iteration, for the progress bar.
+    pub per_iteration: usize,
+    pub rows: Vec<RunRow>,
+    pub current: Option<String>,
+    pub summary: Option<RunSummary>,
+    pub abort: Option<tokio::task::AbortHandle>,
+    pub started: Instant,
+    pub finished: Option<Instant>,
+    pub selected: Option<usize>,
+    pub stopped: bool,
+}
+
+impl RunState {
+    pub fn running(&self) -> bool {
+        self.summary.is_none() && !self.stopped
+    }
+}
+
+/// UI state that belongs to an open workspace but not to the files.
+#[derive(Default)]
+pub struct WorkspaceUi {
+    pub filter: String,
+    pub collapsed: HashSet<String>,
+    pub req_tab: HashMap<String, ReqTab>,
+    pub resp_tab: RespTab,
+    pub raw: bool,
+    /// Request whose URL field should take focus next frame (just created).
+    pub focus_url: Option<String>,
+    /// Display form of each response body, computed once per response.
+    pub body_views: HashMap<String, BodyViewCache>,
+    pub send_started: HashMap<String, Instant>,
+}
+
+pub struct BodyViewCache {
+    pub body_ptr: usize,
+    pub raw: bool,
+    pub view: std::sync::Arc<crate::body_view::BodyView>,
+}
+
+pub struct Workspace {
+    pub collection: Collection,
+    pub environments: Vec<Environment>,
+    pub active_env: String,
+    /// Variables set by scripts. Session only: a token pulled from a login
+    /// response is exactly what must never land in a committed file.
+    pub runtime: VarMap,
+    pub tabs: Vec<String>,
+    pub active: Option<String>,
+    pub drafts: HashMap<String, RequestNode>,
+    pub saved: HashMap<String, RequestNode>,
+    pub results: HashMap<String, ExecResult>,
+    pub sending: HashMap<String, tokio::task::AbortHandle>,
+    pub run: Option<RunState>,
+    /// Kept alive for its side effect: dropping it stops watching.
+    pub _watcher: Option<watcher::Watcher>,
+    pub ui: WorkspaceUi,
+    /// Collection metadata edited in the settings modal, saved after a pause.
+    pub meta_save_at: Option<Instant>,
+    /// Environments edited in the modal, saved after a pause.
+    pub env_save_at: Option<Instant>,
+}
+
+impl Workspace {
+    pub fn root(&self) -> &Path {
+        &self.collection.root_dir
+    }
+
+    pub fn is_dirty(&self, id: &str) -> bool {
+        match (self.drafts.get(id), self.saved.get(id)) {
+            (Some(d), Some(s)) => d != s,
+            _ => false,
+        }
+    }
+
+    pub fn active_environment(&self) -> Option<&Environment> {
+        self.environments.iter().find(|e| e.name == self.active_env)
+    }
+
+    /// The scopes a send would use right now.
+    pub fn scopes(&self) -> VariableScopes {
+        VariableScopes {
+            collection: rows_to_map(&self.collection.variables),
+            environment: self.active_environment().map(|e| rows_to_map(&e.values)).unwrap_or_default(),
+            runtime: self.runtime.clone(),
+        }
+    }
+
+    /// Values and where each came from, for highlighting `{{vars}}`.
+    pub fn var_lookup(&self) -> crate::widgets::VarLookup {
+        let scopes = self.scopes();
+        let mut sources = HashMap::new();
+        for name in scopes.collection.keys() {
+            sources.insert(name.clone(), "collection");
+        }
+        for name in scopes.environment.keys() {
+            sources.insert(name.clone(), "environment");
+        }
+        for name in scopes.runtime.keys() {
+            sources.insert(name.clone(), "this session");
+        }
+        crate::widgets::VarLookup { values: scopes.flatten(), sources }
+    }
+}
+
+/// Every state change the UI can ask for.
+#[derive(Clone, Debug)]
+pub enum Action {
+    OpenCollectionDialog,
+    NewCollection,
+    CreateCollection(String),
+    LoadWorkspace(PathBuf),
+    ForgetWorkspace(String),
+    CloseWorkspace,
+    Refresh,
+    ImportPostman,
+    ImportPostmanEnvironment,
+    ExportPostman,
+    ExportEnvironment(usize),
+
+    OpenRequest(String),
+    CloseTab(String),
+    CloseTabNow(String),
+    CloseOtherTabs(String),
+    SetActive(String),
+    NextTab(i32),
+    Save(String),
+    SaveActive,
+    Revert(String),
+
+    PromptRename { folder: bool, id: String, name: String },
+    CollapseAll,
+    PromptNewRequest(PathBuf),
+    CreateRequest(PathBuf, String),
+    PromptNewFolder(PathBuf),
+    CreateFolder(PathBuf, String),
+    RenameRequest(String, String),
+    RenameFolder(String, String),
+    Duplicate(String),
+    ConfirmDelete(PathBuf, String),
+    Delete(PathBuf),
+    MoveRequest(String, PathBuf),
+    EditFolder(String),
+    SaveFolder(Box<FolderNode>),
+
+    Send(String),
+    SendActive,
+    Cancel(String),
+    SetupRun(PathBuf),
+    StartRun(PathBuf, RunOptions),
+    StopRun,
+    ShowRunner,
+
+    SetEnv(String),
+    PromptNewEnvironment,
+    PromptRenameEnvironment(usize, String),
+    CreateEnvironment(String),
+    RenameEnvironment(usize, String),
+    ConfirmRemoveEnvironment(usize),
+    RemoveEnvironment(usize),
+
+    SetSettings(RequestSettings),
+    Show(ModalKind),
+    TogglePalette,
+    Toast(ToastKind, String),
+    Copy(String),
+    SaveResponse(String),
+    ImportCurl(String, String),
+}
+
+/// Modals that can be opened by name from anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalKind {
+    Environments,
+    Collection,
+    Settings,
+    Cookies,
+    Session,
+    Shortcuts,
+    Snippet,
+}
+
+/// Results coming back from background work.
+pub enum Msg {
+    TreeChanged(PathBuf),
+    Sent { root: PathBuf, id: String, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
+    Run { root: PathBuf, event: RunEvent },
+    RunDone { root: PathBuf, summary: RunSummary, changes: Vec<(String, Option<String>)> },
+}
+
+pub struct App {
+    pub rt: tokio::runtime::Runtime,
+    pub engine: Engine,
+    pub tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+    pub ctx: egui::Context,
+    pub state_path: Option<PathBuf>,
+    pub app_state: AppState,
+    pub prefs: Prefs,
+    pub ws: Option<Workspace>,
+    pub modal: Option<Modal>,
+    pub palette: Option<crate::ui::palette::PaletteState>,
+    pub toasts: Vec<Toast>,
+    next_toast: u64,
+    pub actions: Vec<Action>,
+}
+
+/// Differences between two runtime scopes, as set/unset operations.
+fn runtime_changes(before: &VarMap, after: &VarMap) -> Vec<(String, Option<String>)> {
+    let mut changes = Vec::new();
+    for (k, v) in after {
+        if before.get(k) != Some(v) {
+            changes.push((k.clone(), Some(v.clone())));
+        }
+    }
+    for k in before.keys() {
+        if !after.contains_key(k) {
+            changes.push((k.clone(), None));
+        }
+    }
+    changes
+}
+
+fn apply_changes(runtime: &mut VarMap, changes: Vec<(String, Option<String>)>) {
+    for (k, v) in changes {
+        match v {
+            Some(v) => {
+                runtime.insert(k, v);
+            }
+            None => {
+                runtime.shift_remove(&k);
+            }
+        }
+    }
+}
+
+impl App {
+    pub fn new(ctx: egui::Context, prefs: Prefs, state_path: Option<PathBuf>) -> App {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("apiman-net")
+            .enable_all()
+            .build()
+            .expect("start the network runtime");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app_state = state_path.as_deref().map(AppState::load_from).unwrap_or_default();
+        prefs.theme.apply(&ctx);
+        let mut app = App {
+            rt,
+            engine: Engine::new(),
+            tx,
+            rx,
+            ctx,
+            state_path,
+            app_state,
+            prefs,
+            ws: None,
+            modal: None,
+            palette: None,
+            toasts: Vec::new(),
+            next_toast: 0,
+            actions: Vec::new(),
+        };
+        if let Some(dir) = app.app_state.active_dir.clone() {
+            if Path::new(&dir).is_dir() {
+                app.load_workspace(PathBuf::from(dir));
+            }
+        }
+        app
+    }
+
+    pub fn act(&mut self, action: Action) {
+        self.actions.push(action);
+    }
+
+    pub fn toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: impl Into<String>) {
+        self.next_toast += 1;
+        self.toasts.push(Toast { id: self.next_toast, kind, text: text.into(), detail: detail.into(), born: Instant::now() });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.toast(ToastKind::Error, text, "");
+    }
+
+    fn persist_state(&mut self) {
+        if let Some(path) = &self.state_path {
+            if let Err(err) = self.app_state.save_to(path) {
+                let path = path.clone();
+                self.toast(ToastKind::Error, err, path.display().to_string());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Background messages
+    // ---------------------------------------------------------------------
+
+    pub fn drain_messages(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::TreeChanged(root) => {
+                    if self.ws.as_ref().is_some_and(|ws| ws.root() == root) {
+                        self.refresh();
+                    }
+                }
+                Msg::Sent { root, id, result, changes } => {
+                    let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
+                    ws.sending.remove(&id);
+                    apply_changes(&mut ws.runtime, changes);
+                    ws.results.insert(id, *result);
+                }
+                Msg::Run { root, event } => {
+                    let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
+                    let Some(run) = ws.run.as_mut() else { continue };
+                    match event {
+                        RunEvent::Started { name, .. } => run.current = Some(name),
+                        RunEvent::Finished { iteration, result, .. } => {
+                            ws.results.insert(result.request_id.clone(), (*result).clone());
+                            run.rows.push(RunRow { iteration, result: *result });
+                        }
+                    }
+                }
+                Msg::RunDone { root, summary, changes } => {
+                    let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
+                    apply_changes(&mut ws.runtime, changes);
+                    if let Some(run) = ws.run.as_mut() {
+                        run.current = None;
+                        run.finished = Some(Instant::now());
+                        run.abort = None;
+                        run.summary = Some(summary);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves edits made in the collection and environment modals once typing pauses.
+    pub fn flush_debounced(&mut self) {
+        let now = Instant::now();
+        let Some(ws) = self.ws.as_mut() else { return };
+        let mut errors = Vec::new();
+        if ws.meta_save_at.is_some_and(|t| t <= now) {
+            ws.meta_save_at = None;
+            if let Err(e) = store::save_collection_meta(&ws.collection.root_dir, &CollectionMeta::of(&ws.collection)) {
+                errors.push(e.0);
+            }
+        }
+        if ws.env_save_at.is_some_and(|t| t <= now) {
+            ws.env_save_at = None;
+            for env in &ws.environments {
+                if let Err(e) = store::save_environment(env) {
+                    errors.push(e.0);
+                }
+            }
+        }
+        let pending = ws.meta_save_at.or(ws.env_save_at);
+        for e in errors {
+            self.error(e);
+        }
+        if let Some(at) = pending {
+            self.ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    /// Writes any pending debounced edits right away (on close).
+    pub fn flush_now(&mut self) {
+        if let Some(ws) = self.ws.as_mut() {
+            let past = Instant::now() - Duration::from_secs(1);
+            ws.meta_save_at = ws.meta_save_at.map(|_| past);
+            ws.env_save_at = ws.env_save_at.map(|_| past);
+        }
+        self.flush_debounced();
+    }
+
+    // ---------------------------------------------------------------------
+    // Workspace lifecycle
+    // ---------------------------------------------------------------------
+
+    pub fn load_workspace(&mut self, root: PathBuf) {
+        self.flush_now();
+        let (collection, environments) = match store::load_workspace(&root) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.error(err.0);
+                return;
+            }
+        };
+
+        self.app_state.remember(&root, &collection.name);
+        let active_env = self
+            .app_state
+            .env_for(&root)
+            .filter(|name| environments.iter().any(|e| &e.name == name))
+            .map(str::to_string)
+            .or_else(|| environments.first().map(|e| e.name.clone()))
+            .unwrap_or_default();
+        self.persist_state();
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let watch_root = root.clone();
+        let watcher = watcher::watch(&root, move || {
+            let _ = tx.send(Msg::TreeChanged(watch_root.clone()));
+            ctx.request_repaint();
+        })
+        .ok();
+
+        if let Some(old) = self.ws.take() {
+            for handle in old.sending.values() {
+                handle.abort();
+            }
+            if let Some(abort) = old.run.as_ref().and_then(|r| r.abort.as_ref()) {
+                abort.abort();
+            }
+        }
+        self.ws = Some(Workspace {
+            collection,
+            environments,
+            active_env,
+            runtime: VarMap::new(),
+            tabs: Vec::new(),
+            active: None,
+            drafts: HashMap::new(),
+            saved: HashMap::new(),
+            results: HashMap::new(),
+            sending: HashMap::new(),
+            run: None,
+            _watcher: watcher,
+            ui: WorkspaceUi::default(),
+            meta_save_at: None,
+            env_save_at: None,
+        });
+        self.modal = None;
+    }
+
+    /// Re-reads the tree from disk, keeping open tabs and unsaved edits. A
+    /// file deleted underneath us closes its tab rather than leaving a ghost.
+    pub fn refresh(&mut self) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        let (mut collection, mut environments) = match store::load_workspace(ws.root()) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let msg = err.0;
+                self.error(msg);
+                return;
+            }
+        };
+        // Edits waiting for their debounced save win over the file.
+        if ws.meta_save_at.is_some() {
+            let children = std::mem::take(&mut collection.children);
+            collection = Collection { children, ..ws.collection.clone() };
+        }
+        if ws.env_save_at.is_some() {
+            environments = ws.environments.clone();
+        }
+
+        let on_disk: HashMap<String, RequestNode> =
+            collection.requests().into_iter().map(|r| (r.id.clone(), r.clone())).collect();
+        let mut drafts = HashMap::new();
+        let mut saved = HashMap::new();
+        for id in &ws.tabs {
+            if let Some(fresh) = on_disk.get(id) {
+                let draft = match ws.drafts.get(id) {
+                    Some(d) if ws.is_dirty(id) => d.clone(),
+                    _ => fresh.clone(),
+                };
+                drafts.insert(id.clone(), draft);
+                saved.insert(id.clone(), fresh.clone());
+            }
+        }
+        ws.tabs.retain(|id| id == RUNNER_TAB || on_disk.contains_key(id));
+        if ws.active.as_ref().is_some_and(|a| !ws.tabs.contains(a)) {
+            ws.active = ws.tabs.last().cloned();
+        }
+        ws.drafts = drafts;
+        ws.saved = saved;
+        if !environments.iter().any(|e| e.name == ws.active_env) && !ws.active_env.is_empty() {
+            ws.active_env = environments.first().map(|e| e.name.clone()).unwrap_or_default();
+        }
+        ws.collection = collection;
+        ws.environments = environments;
+    }
+
+    // ---------------------------------------------------------------------
+    // Actions
+    // ---------------------------------------------------------------------
+
+    pub fn apply_actions(&mut self) {
+        let mut guard = 0;
+        while !self.actions.is_empty() && guard < 64 {
+            guard += 1;
+            let batch = std::mem::take(&mut self.actions);
+            for action in batch {
+                self.apply(action);
+            }
+        }
+    }
+
+    fn ws_root(&self) -> Option<PathBuf> {
+        self.ws.as_ref().map(|ws| ws.root().to_path_buf())
+    }
+
+    pub fn apply(&mut self, action: Action) {
+        match action {
+            Action::OpenCollectionDialog => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Open a collection folder").pick_folder() {
+                    self.load_workspace(dir);
+                }
+            }
+            Action::NewCollection => {
+                self.modal = Some(Modal::Prompt {
+                    title: "New collection".into(),
+                    message: "Next you'll choose where its folder goes.".into(),
+                    value: "My API".into(),
+                    confirm: "Choose folder…".into(),
+                    then: PromptThen::NewCollection,
+                });
+            }
+            Action::CreateCollection(name) => {
+                let Some(parent) = rfd::FileDialog::new().set_title("Where should the collection folder go?").pick_folder() else {
+                    return;
+                };
+                let root = unique_dir(&parent, &store::slugify(&name));
+                match store::init_collection(&root, &name) {
+                    Ok(()) => {
+                        self.load_workspace(root.clone());
+                        self.toast(ToastKind::Success, format!("Created {name}"), root.display().to_string());
+                    }
+                    Err(e) => self.error(e.0),
+                }
+            }
+            Action::LoadWorkspace(root) => {
+                if root.is_dir() {
+                    self.load_workspace(root);
+                } else {
+                    self.toast(ToastKind::Error, "That folder no longer exists", root.display().to_string());
+                    self.app_state.forget(&root.to_string_lossy());
+                    self.persist_state();
+                }
+            }
+            Action::ForgetWorkspace(root) => {
+                self.app_state.forget(&root);
+                self.persist_state();
+            }
+            Action::CloseWorkspace => {
+                self.flush_now();
+                self.ws = None;
+                self.app_state.active_dir = None;
+                self.persist_state();
+            }
+            Action::Refresh => {
+                self.refresh();
+                self.toast(ToastKind::Info, "Reloaded from disk", "");
+            }
+            Action::ImportPostman => self.import_postman(),
+            Action::ImportPostmanEnvironment => self.import_postman_environment(),
+            Action::ExportPostman => self.export_postman(),
+            Action::ExportEnvironment(index) => self.export_environment(index),
+
+            Action::OpenRequest(id) => self.open_request(&id),
+            Action::CloseTab(id) => {
+                let dirty = self.ws.as_ref().is_some_and(|ws| ws.is_dirty(&id));
+                if dirty {
+                    let name = self.ws.as_ref().and_then(|ws| ws.drafts.get(&id)).map(|r| r.name.clone()).unwrap_or_default();
+                    self.modal = Some(Modal::Confirm {
+                        title: "Discard changes?".into(),
+                        message: format!("\u{201c}{name}\u{201d} has unsaved edits."),
+                        confirm: "Discard".into(),
+                        danger: true,
+                        then: Box::new(Action::CloseTabNow(id)),
+                    });
+                } else {
+                    self.close_tab(&id);
+                }
+            }
+            Action::CloseTabNow(id) => self.close_tab(&id),
+            Action::CloseOtherTabs(keep) => {
+                let others: Vec<String> = self.ws.as_ref().map(|ws| ws.tabs.iter().filter(|t| **t != keep).cloned().collect()).unwrap_or_default();
+                for id in others {
+                    if !self.ws.as_ref().is_some_and(|ws| ws.is_dirty(&id)) {
+                        self.close_tab(&id);
+                    }
+                }
+            }
+            Action::SetActive(id) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.active = Some(id);
+                }
+            }
+            Action::NextTab(step) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    if !ws.tabs.is_empty() {
+                        let at = ws.active.as_ref().and_then(|a| ws.tabs.iter().position(|t| t == a)).unwrap_or(0) as i32;
+                        let next = (at + step).rem_euclid(ws.tabs.len() as i32) as usize;
+                        ws.active = Some(ws.tabs[next].clone());
+                    }
+                }
+            }
+            Action::Save(id) => self.save(&id),
+            Action::SaveActive => {
+                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()) {
+                    if id != RUNNER_TAB {
+                        self.save(&id);
+                    }
+                }
+            }
+            Action::Revert(id) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    if let Some(saved) = ws.saved.get(&id).cloned() {
+                        ws.drafts.insert(id, saved);
+                    }
+                }
+            }
+
+            Action::PromptRename { folder, id, name } => {
+                self.modal = Some(Modal::Prompt {
+                    title: if folder { "Rename folder".into() } else { "Rename request".into() },
+                    message: String::new(),
+                    value: name,
+                    confirm: "Rename".into(),
+                    then: if folder { PromptThen::RenameFolder(id) } else { PromptThen::RenameRequest(id) },
+                });
+            }
+            Action::CollapseAll => {
+                if let Some(ws) = self.ws.as_mut() {
+                    let mut ids = Vec::new();
+                    crate::ui::sidebar::collect_folders(&ws.collection.children, &mut ids);
+                    ws.ui.collapsed.extend(ids);
+                }
+            }
+            Action::PromptNewRequest(dir) => {
+                self.modal = Some(Modal::Prompt {
+                    title: "New request".into(),
+                    message: self.location_label(&dir),
+                    value: "New Request".into(),
+                    confirm: "Create".into(),
+                    then: PromptThen::NewRequest(dir),
+                });
+            }
+            Action::CreateRequest(dir, name) => match store::create_request(&dir, &name) {
+                Ok(request) => {
+                    self.refresh();
+                    let id = request.id.clone();
+                    self.open_request(&id);
+                    if let Some(ws) = self.ws.as_mut() {
+                        ws.ui.focus_url = Some(id);
+                    }
+                }
+                Err(e) => self.error(e.0),
+            },
+            Action::PromptNewFolder(dir) => {
+                self.modal = Some(Modal::Prompt {
+                    title: "New folder".into(),
+                    message: self.location_label(&dir),
+                    value: "New Folder".into(),
+                    confirm: "Create".into(),
+                    then: PromptThen::NewFolder(dir),
+                });
+            }
+            Action::CreateFolder(dir, name) => match store::create_folder(&dir, &name) {
+                Ok(_) => self.refresh(),
+                Err(e) => self.error(e.0),
+            },
+            Action::RenameRequest(id, name) => self.rename_request(&id, &name),
+            Action::RenameFolder(id, name) => {
+                let folder = self.ws.as_ref().and_then(|ws| match ws.collection.find(&id) {
+                    Some(TreeNode::Folder(f)) => Some(f.clone()),
+                    _ => None,
+                });
+                if let Some(folder) = folder {
+                    match store::rename_folder(&folder, &name) {
+                        Ok(()) => self.refresh(),
+                        Err(e) => self.error(e.0),
+                    }
+                }
+            }
+            Action::Duplicate(id) => {
+                let request = self.ws.as_ref().and_then(|ws| ws.drafts.get(&id).cloned().or_else(|| ws.collection.find_request(&id).cloned()));
+                if let Some(request) = request {
+                    match store::duplicate_request(&request) {
+                        Ok(copy) => {
+                            self.refresh();
+                            self.open_request(&copy.id);
+                        }
+                        Err(e) => self.error(e.0),
+                    }
+                }
+            }
+            Action::ConfirmDelete(path, name) => {
+                let is_dir = path.is_dir();
+                self.modal = Some(Modal::Confirm {
+                    title: if is_dir { "Delete folder?".into() } else { "Delete request?".into() },
+                    message: if is_dir {
+                        format!("\u{201c}{name}\u{201d} and every request inside it will be deleted from disk.")
+                    } else {
+                        format!("\u{201c}{name}\u{201d} will be deleted from disk.")
+                    },
+                    confirm: "Delete".into(),
+                    danger: true,
+                    then: Box::new(Action::Delete(path)),
+                });
+            }
+            Action::Delete(path) => match store::delete_node(&path) {
+                Ok(()) => {
+                    let id = path_id(&path);
+                    let prefix = format!("{id}{}", std::path::MAIN_SEPARATOR);
+                    let closing: Vec<String> = self
+                        .ws
+                        .as_ref()
+                        .map(|ws| ws.tabs.iter().filter(|t| **t == id || t.starts_with(&prefix)).cloned().collect())
+                        .unwrap_or_default();
+                    for tab in closing {
+                        self.close_tab(&tab);
+                    }
+                    self.refresh();
+                }
+                Err(e) => self.error(e.0),
+            },
+            Action::MoveRequest(id, dir) => self.move_request(&id, &dir),
+            Action::EditFolder(id) => {
+                let folder = self.ws.as_ref().and_then(|ws| match ws.collection.find(&id) {
+                    Some(TreeNode::Folder(f)) => Some(f.clone()),
+                    _ => None,
+                });
+                if let Some(folder) = folder {
+                    self.modal = Some(Modal::Folder { tab: MetaTab::Auth, draft: Box::new(folder) });
+                }
+            }
+            Action::SaveFolder(folder) => match store::save_folder_meta(&folder.dir_path, &FolderMeta::of(&folder)) {
+                Ok(()) => {
+                    self.refresh();
+                    self.toast(ToastKind::Success, format!("Saved folder \u{201c}{}\u{201d}", folder.name), "");
+                }
+                Err(e) => self.error(e.0),
+            },
+
+            Action::Send(id) => self.send(&id),
+            Action::SendActive => {
+                if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()) {
+                    if id != RUNNER_TAB {
+                        self.send(&id);
+                    }
+                }
+            }
+            Action::Cancel(id) => {
+                if let Some(ws) = self.ws.as_mut() {
+                    if let Some(handle) = ws.sending.remove(&id) {
+                        handle.abort();
+                        let name = ws.drafts.get(&id).map(|r| r.name.clone()).unwrap_or_default();
+                        ws.results.insert(
+                            id.clone(),
+                            ExecResult { request_id: id, request_name: name, error: Some("Request cancelled".into()), ..ExecResult::default() },
+                        );
+                    }
+                }
+            }
+            Action::SetupRun(target) => {
+                let Some(ws) = self.ws.as_ref() else { return };
+                let count = ws.collection.requests_under(&target).len();
+                let label = if target == ws.collection.root_dir {
+                    ws.collection.name.clone()
+                } else {
+                    match ws.collection.find(&path_id(&target)) {
+                        Some(node) => node.name().to_string(),
+                        None => target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    }
+                };
+                if count == 0 {
+                    self.toast(ToastKind::Info, format!("\u{201c}{label}\u{201d} has no requests to run"), "");
+                    return;
+                }
+                self.modal = Some(Modal::RunSetup { target, label, count, iterations: "1".into(), delay: "0".into(), stop_on_failure: false });
+            }
+            Action::StartRun(target, options) => self.start_run(target, options),
+            Action::StopRun => {
+                if let Some(run) = self.ws.as_mut().and_then(|ws| ws.run.as_mut()) {
+                    if let Some(abort) = run.abort.take() {
+                        abort.abort();
+                    }
+                    run.stopped = true;
+                    run.current = None;
+                    run.finished = Some(Instant::now());
+                }
+            }
+            Action::ShowRunner => {
+                if let Some(ws) = self.ws.as_mut() {
+                    if !ws.tabs.iter().any(|t| t == RUNNER_TAB) {
+                        ws.tabs.push(RUNNER_TAB.into());
+                    }
+                    ws.active = Some(RUNNER_TAB.into());
+                }
+            }
+
+            Action::SetEnv(name) => {
+                let Some(root) = self.ws_root() else { return };
+                if let Some(ws) = self.ws.as_mut() {
+                    ws.active_env = name.clone();
+                }
+                self.app_state.set_env(&root, &name);
+                self.persist_state();
+            }
+            Action::PromptNewEnvironment => {
+                self.flush_now();
+                self.modal = Some(Modal::Prompt {
+                    title: "New environment".into(),
+                    message: "For example Local, Staging, or Production.".into(),
+                    value: String::new(),
+                    confirm: "Create".into(),
+                    then: PromptThen::NewEnvironment,
+                });
+            }
+            Action::PromptRenameEnvironment(index, name) => {
+                self.flush_now();
+                self.modal = Some(Modal::Prompt {
+                    title: "Rename environment".into(),
+                    message: String::new(),
+                    value: name,
+                    confirm: "Rename".into(),
+                    then: PromptThen::RenameEnvironment(index),
+                });
+            }
+            Action::CreateEnvironment(name) => {
+                let Some(root) = self.ws_root() else { return };
+                let env = Environment { name: name.clone(), file_path: store::new_environment_path(&root, &name), values: Vec::new(), local: false };
+                match store::save_environment(&env) {
+                    Ok(_) => {
+                        self.refresh();
+                        let index = self.ws.as_ref().and_then(|ws| ws.environments.iter().position(|e| e.name == name)).unwrap_or(0);
+                        self.modal = Some(Modal::Environments { selected: index });
+                        if self.ws.as_ref().is_some_and(|ws| ws.active_env.is_empty()) {
+                            self.act(Action::SetEnv(name));
+                        }
+                    }
+                    Err(e) => self.error(e.0),
+                }
+            }
+            Action::RenameEnvironment(index, name) => {
+                let Some(root) = self.ws_root() else { return };
+                let env = self.ws.as_ref().and_then(|ws| ws.environments.get(index).cloned());
+                if let Some(env) = env {
+                    self.flush_now();
+                    match store::rename_environment(&root, &env, &name) {
+                        Ok(_) => {
+                            let was_active = self.ws.as_ref().is_some_and(|ws| ws.active_env == env.name);
+                            self.refresh();
+                            if was_active {
+                                self.act(Action::SetEnv(name.clone()));
+                            }
+                            let index = self.ws.as_ref().and_then(|ws| ws.environments.iter().position(|e| e.name == name)).unwrap_or(0);
+                            self.modal = Some(Modal::Environments { selected: index });
+                        }
+                        Err(e) => self.error(e.0),
+                    }
+                }
+            }
+            Action::ConfirmRemoveEnvironment(index) => {
+                let name = self.ws.as_ref().and_then(|ws| ws.environments.get(index)).map(|e| e.name.clone()).unwrap_or_default();
+                self.modal = Some(Modal::Confirm {
+                    title: "Delete environment?".into(),
+                    message: format!("\u{201c}{name}\u{201d} and its local secrets file will be deleted from disk."),
+                    confirm: "Delete".into(),
+                    danger: true,
+                    then: Box::new(Action::RemoveEnvironment(index)),
+                });
+            }
+            Action::RemoveEnvironment(index) => {
+                let env = self.ws.as_ref().and_then(|ws| ws.environments.get(index).cloned());
+                if let Some(env) = env {
+                    if let Some(ws) = self.ws.as_mut() {
+                        ws.env_save_at = None;
+                    }
+                    match store::remove_environment(&env) {
+                        Ok(()) => {
+                            self.refresh();
+                            self.modal = Some(Modal::Environments { selected: 0 });
+                        }
+                        Err(e) => self.error(e.0),
+                    }
+                }
+            }
+
+            Action::SetSettings(settings) => {
+                self.app_state.settings = settings;
+                self.persist_state();
+            }
+            Action::Show(kind) => self.show_modal(kind),
+            Action::TogglePalette => {
+                self.palette = match self.palette {
+                    Some(_) => None,
+                    None => Some(crate::ui::palette::PaletteState::default()),
+                };
+            }
+            Action::Toast(kind, text) => self.toast(kind, text, ""),
+            Action::Copy(text) => {
+                self.ctx.copy_text(text);
+                self.toast(ToastKind::Success, "Copied to clipboard", "");
+            }
+            Action::SaveResponse(id) => self.save_response(&id),
+            Action::ImportCurl(id, command) => match codegen::parse_curl(&command) {
+                Ok(parsed) => {
+                    if let Some(draft) = self.ws.as_mut().and_then(|ws| ws.drafts.get_mut(&id)) {
+                        draft.method = parsed.method;
+                        draft.url = parsed.url;
+                        draft.params = parsed.params;
+                        draft.headers = parsed.headers;
+                        draft.body = parsed.body;
+                        draft.auth = parsed.auth;
+                        self.toast(ToastKind::Success, "Imported the cURL command", "Review it, then save.");
+                    }
+                }
+                Err(e) => self.error(format!("Could not read that cURL command: {e}")),
+            },
+        }
+    }
+
+    fn show_modal(&mut self, kind: ModalKind) {
+        if self.ws.is_none() && !matches!(kind, ModalKind::Settings | ModalKind::Shortcuts | ModalKind::Cookies) {
+            return;
+        }
+        self.modal = Some(match kind {
+            ModalKind::Environments => {
+                let selected = self.ws.as_ref().and_then(|ws| ws.environments.iter().position(|e| e.name == ws.active_env)).unwrap_or(0);
+                Modal::Environments { selected }
+            }
+            ModalKind::Collection => Modal::Collection { tab: MetaTab::Variables },
+            ModalKind::Settings => Modal::Settings,
+            ModalKind::Cookies => Modal::Cookies,
+            ModalKind::Session => Modal::Session,
+            ModalKind::Shortcuts => Modal::Shortcuts,
+            ModalKind::Snippet => {
+                let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone()).filter(|id| id != RUNNER_TAB) else { return };
+                Modal::Snippet { request_id: id, lang: codegen::SnippetLang::Curl }
+            }
+        });
+    }
+
+    fn location_label(&self, dir: &Path) -> String {
+        let Some(ws) = self.ws.as_ref() else { return String::new() };
+        if dir == ws.collection.root_dir {
+            return format!("In {}", ws.collection.name);
+        }
+        match ws.collection.find(&path_id(dir)) {
+            Some(node) => format!("In {}", node.name()),
+            None => String::new(),
+        }
+    }
+
+    pub fn open_request(&mut self, id: &str) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        if !ws.tabs.iter().any(|t| t == id) {
+            let Some(request) = ws.collection.find_request(id).cloned() else { return };
+            ws.drafts.insert(id.to_string(), request.clone());
+            ws.saved.insert(id.to_string(), request);
+            // Open next to the active tab, like a browser.
+            let at = ws.active.as_ref().and_then(|a| ws.tabs.iter().position(|t| t == a)).map_or(ws.tabs.len(), |i| i + 1);
+            ws.tabs.insert(at, id.to_string());
+        }
+        ws.active = Some(id.to_string());
+    }
+
+    fn close_tab(&mut self, id: &str) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        let Some(at) = ws.tabs.iter().position(|t| t == id) else { return };
+        ws.tabs.remove(at);
+        ws.drafts.remove(id);
+        ws.saved.remove(id);
+        if ws.active.as_deref() == Some(id) {
+            ws.active = ws.tabs.get(at).or_else(|| ws.tabs.get(at.saturating_sub(1))).cloned();
+        }
+    }
+
+    fn save(&mut self, id: &str) {
+        let Some(draft) = self.ws.as_ref().and_then(|ws| ws.drafts.get(id).cloned()) else { return };
+        let saved_name = self.ws.as_ref().and_then(|ws| ws.saved.get(id)).map(|r| r.name.clone());
+        if let Err(e) = store::save_request(&draft) {
+            self.error(e.0);
+            return;
+        }
+        if let Some(ws) = self.ws.as_mut() {
+            ws.saved.insert(id.to_string(), draft.clone());
+        }
+        // A changed name means a changed file name too.
+        if saved_name.is_some_and(|n| n != draft.name) && !draft.name.trim().is_empty() {
+            self.rename_request(id, &draft.name.clone());
+        } else {
+            self.refresh();
+        }
+    }
+
+    fn rename_request(&mut self, id: &str, name: &str) {
+        let Some(ws) = self.ws.as_ref() else { return };
+        let Some(current) = ws.drafts.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned()) else { return };
+        let was_dirty = ws.is_dirty(id);
+        // Rename what is on disk, so unsaved edits stay unsaved.
+        let on_disk = ws.saved.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned()).unwrap_or(current.clone());
+        let renamed = match store::rename_request(&on_disk, name) {
+            Ok(r) => r,
+            Err(e) => {
+                self.error(e.0);
+                return;
+            }
+        };
+        let new_id = renamed.id.clone();
+        if let Some(ws) = self.ws.as_mut() {
+            let mut draft = if was_dirty { current } else { renamed.clone() };
+            draft.name = name.to_string();
+            draft.set_path(renamed.file_path.clone());
+            for tab in ws.tabs.iter_mut() {
+                if tab == id {
+                    *tab = new_id.clone();
+                }
+            }
+            if ws.active.as_deref() == Some(id) {
+                ws.active = Some(new_id.clone());
+            }
+            if ws.drafts.remove(id).is_some() {
+                ws.drafts.insert(new_id.clone(), draft);
+                ws.saved.insert(new_id.clone(), renamed);
+            }
+            ws.saved.remove(id);
+            if let Some(result) = ws.results.remove(id) {
+                ws.results.insert(new_id.clone(), result);
+            }
+        }
+        self.refresh();
+    }
+
+    fn move_request(&mut self, id: &str, dir: &Path) {
+        let Some(request) = self.ws.as_ref().and_then(|ws| ws.collection.find_request(id).cloned()) else { return };
+        if self.ws.as_ref().is_some_and(|ws| ws.is_dirty(id)) {
+            self.error("Save or revert the request before moving it");
+            return;
+        }
+        match store::move_request(&request, dir) {
+            Ok(moved) => {
+                let was_open = self.ws.as_ref().is_some_and(|ws| ws.tabs.iter().any(|t| t == id));
+                let was_active = self.ws.as_ref().is_some_and(|ws| ws.active.as_deref() == Some(id));
+                if let Some(ws) = self.ws.as_mut() {
+                    if let Some(result) = ws.results.remove(id) {
+                        ws.results.insert(moved.id.clone(), result);
+                    }
+                }
+                self.close_tab(id);
+                self.refresh();
+                if was_open {
+                    self.open_request(&moved.id);
+                    if !was_active {
+                        // Opening made it active; that's fine for a move the user just did.
+                    }
+                }
+            }
+            Err(e) => self.error(e.0),
+        }
+    }
+
+    fn send(&mut self, id: &str) {
+        let settings = self.app_state.settings.clone();
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let Some(ws) = self.ws.as_mut() else { return };
+        let Some(request) = ws.drafts.get(id).cloned() else { return };
+        if ws.sending.contains_key(id) {
+            return;
+        }
+        let collection = ws.collection.clone();
+        let mut scopes = ws.scopes();
+        let root = ws.root().to_path_buf();
+        let request_id = id.to_string();
+
+        let handle = self.rt.spawn(async move {
+            let before = scopes.runtime.clone();
+            let info = ScriptInfo { request_name: request.name.clone(), request_id: request.id.clone(), iteration: 0, iteration_count: 1 };
+            let outcome = runner::run_request(&engine, &request, &collection, &mut scopes, &settings, info).await;
+            let changes = runtime_changes(&before, &scopes.runtime);
+            let _ = tx.send(Msg::Sent { root, id: request_id, result: Box::new(outcome.result), changes });
+            ctx.request_repaint();
+        });
+        ws.sending.insert(id.to_string(), handle.abort_handle());
+        ws.ui.send_started.insert(id.to_string(), Instant::now());
+        ws.ui.resp_tab = if ws.ui.resp_tab == RespTab::Sent { RespTab::Body } else { ws.ui.resp_tab };
+    }
+
+    fn start_run(&mut self, target: PathBuf, options: RunOptions) {
+        let settings = self.app_state.settings.clone();
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let Some(ws) = self.ws.as_mut() else { return };
+        if ws.run.as_ref().is_some_and(RunState::running) {
+            return;
+        }
+        // Unsaved drafts run as they are on screen.
+        let requests: Vec<RequestNode> = ws
+            .collection
+            .requests_under(&target)
+            .into_iter()
+            .map(|r| ws.drafts.get(&r.id).cloned().unwrap_or_else(|| r.clone()))
+            .collect();
+        let label = if target == ws.collection.root_dir {
+            ws.collection.name.clone()
+        } else {
+            ws.collection.find(&path_id(&target)).map(|n| n.name().to_string()).unwrap_or_default()
+        };
+        let collection = ws.collection.clone();
+        let mut scopes = ws.scopes();
+        let root = ws.root().to_path_buf();
+        let per_iteration = requests.len();
+        let run_options = options.clone();
+
+        let handle = self.rt.spawn(async move {
+            let before = scopes.runtime.clone();
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let progress_root = root.clone();
+            let summary = runner::run_sequence(&engine, &requests, &collection, &mut scopes, &settings, &run_options, move |event| {
+                let _ = progress_tx.send(Msg::Run { root: progress_root.clone(), event });
+                progress_ctx.request_repaint();
+            })
+            .await;
+            let changes = runtime_changes(&before, &scopes.runtime);
+            let _ = tx.send(Msg::RunDone { root, summary, changes });
+            ctx.request_repaint();
+        });
+
+        ws.run = Some(RunState {
+            target,
+            label,
+            options,
+            per_iteration,
+            rows: Vec::new(),
+            current: None,
+            summary: None,
+            abort: Some(handle.abort_handle()),
+            started: Instant::now(),
+            finished: None,
+            selected: None,
+            stopped: false,
+        });
+        if !ws.tabs.iter().any(|t| t == RUNNER_TAB) {
+            ws.tabs.push(RUNNER_TAB.into());
+        }
+        ws.active = Some(RUNNER_TAB.into());
+    }
+
+    fn save_response(&mut self, id: &str) {
+        let Some(response) = self.ws.as_ref().and_then(|ws| ws.results.get(id)).and_then(|r| r.response.clone()) else { return };
+        let ext = match response.content_type().unwrap_or("") {
+            ct if ct.contains("json") => "json",
+            ct if ct.contains("html") => "html",
+            ct if ct.contains("xml") => "xml",
+            ct if ct.contains("png") => "png",
+            ct if ct.contains("jpeg") => "jpg",
+            ct if ct.contains("pdf") => "pdf",
+            ct if ct.starts_with("text/") => "txt",
+            _ => "bin",
+        };
+        let Some(path) = rfd::FileDialog::new().set_title("Save response body").set_file_name(format!("response.{ext}")).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, response.body.as_slice()) {
+            Ok(()) => self.toast(ToastKind::Success, "Saved response", path.display().to_string()),
+            Err(e) => self.error(format!("Could not save: {e}")),
+        }
+    }
+
+    fn import_postman(&mut self) {
+        let Some(file) = rfd::FileDialog::new().set_title("Import a Postman collection").add_filter("Postman collection", &["json"]).pick_file() else {
+            return;
+        };
+        let json = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) => return self.error(format!("Could not read {}: {e}", file.display())),
+        };
+        if postman::looks_like_environment(&json) {
+            if self.ws.is_some() {
+                return self.import_environment_json(&json);
+            }
+            return self.error("That file is a Postman environment. Open a collection first, then import it from Environments.");
+        }
+        let imported = match postman::import_collection(&json) {
+            Ok(imported) => imported,
+            Err(e) => return self.error(e.0),
+        };
+        let Some(parent) = rfd::FileDialog::new()
+            .set_title(format!("Where should \u{201c}{}\u{201d} be saved?", imported.collection.name))
+            .pick_folder()
+        else {
+            return;
+        };
+        let root = unique_dir(&parent, &store::slugify(&imported.collection.name));
+        match store::write_collection(&root, &imported.collection) {
+            Ok(written) => {
+                self.load_workspace(root.clone());
+                let name = imported.collection.name.clone();
+                let summary = format!("Imported {written} request{} into {name}", if written == 1 { "" } else { "s" });
+                if imported.warnings.is_empty() {
+                    self.toast(ToastKind::Success, summary, root.display().to_string());
+                } else {
+                    self.modal = Some(Modal::ImportReport { title: summary, lines: imported.warnings });
+                }
+            }
+            Err(e) => self.error(e.0),
+        }
+    }
+
+    fn import_postman_environment(&mut self) {
+        let Some(file) = rfd::FileDialog::new().set_title("Import a Postman environment").add_filter("Postman environment", &["json"]).pick_file() else {
+            return;
+        };
+        match std::fs::read_to_string(&file) {
+            Ok(json) => self.import_environment_json(&json),
+            Err(e) => self.error(format!("Could not read {}: {e}", file.display())),
+        }
+    }
+
+    fn import_environment_json(&mut self, json: &str) {
+        let Some(root) = self.ws_root() else { return };
+        if !postman::looks_like_environment(json) {
+            return self.error("That file looks like a collection, not an environment.");
+        }
+        match postman::import_environment(json).map_err(|e| e.0).and_then(|env| store::write_environment(&root, &env).map(|_| env).map_err(|e| e.0)) {
+            Ok(env) => {
+                self.refresh();
+                self.toast(ToastKind::Success, format!("Imported environment \u{201c}{}\u{201d}", env.name), "");
+                if self.ws.as_ref().is_some_and(|ws| ws.active_env.is_empty()) {
+                    self.act(Action::SetEnv(env.name));
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn export_postman(&mut self) {
+        let Some(ws) = self.ws.as_ref() else { return };
+        // Export what is saved on disk, not unsaved drafts.
+        let fresh = match store::load_collection(ws.root()) {
+            Ok(c) => c,
+            Err(e) => return self.error(e.0),
+        };
+        let name = format!("{}.postman_collection.json", store::slugify(&fresh.name));
+        let Some(path) = rfd::FileDialog::new().set_title("Export as a Postman collection").set_file_name(name).add_filter("JSON", &["json"]).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, postman::export_collection(&fresh)) {
+            Ok(()) => self.toast(ToastKind::Success, "Exported Postman collection", path.display().to_string()),
+            Err(e) => self.error(format!("Could not write {}: {e}", path.display())),
+        }
+    }
+
+    fn export_environment(&mut self, index: usize) {
+        let Some(env) = self.ws.as_ref().and_then(|ws| ws.environments.get(index).cloned()) else { return };
+        let name = format!("{}.postman_environment.json", store::slugify(&env.name));
+        let Some(path) = rfd::FileDialog::new().set_title("Export as a Postman environment").set_file_name(name).add_filter("JSON", &["json"]).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, postman::export_environment(&env)) {
+            Ok(()) => self.toast(ToastKind::Success, format!("Exported \u{201c}{}\u{201d}", env.name), path.display().to_string()),
+            Err(e) => self.error(format!("Could not write {}: {e}", path.display())),
+        }
+    }
+
+    /// Confirms a prompt modal with `value`.
+    pub fn confirm_prompt(&mut self, then: PromptThen, value: String) {
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            return;
+        }
+        self.modal = None;
+        match then {
+            PromptThen::NewRequest(dir) => self.act(Action::CreateRequest(dir, value)),
+            PromptThen::NewFolder(dir) => self.act(Action::CreateFolder(dir, value)),
+            PromptThen::RenameRequest(id) => self.act(Action::RenameRequest(id, value)),
+            PromptThen::RenameFolder(id) => self.act(Action::RenameFolder(id, value)),
+            PromptThen::NewEnvironment => self.act(Action::CreateEnvironment(value)),
+            PromptThen::RenameEnvironment(index) => self.act(Action::RenameEnvironment(index, value)),
+            PromptThen::NewCollection => self.act(Action::CreateCollection(value)),
+        }
+    }
+}
+
+fn unique_dir(parent: &Path, base: &str) -> PathBuf {
+    let mut dir = parent.join(base);
+    let mut n = 2;
+    while dir.exists() {
+        dir = parent.join(format!("{base}-{n}"));
+        n += 1;
+    }
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_changes_capture_sets_and_unsets() {
+        let before: VarMap = [("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())].into_iter().collect();
+        let after: VarMap = [("a".to_string(), "1".to_string()), ("c".to_string(), "3".to_string())].into_iter().collect();
+        let changes = runtime_changes(&before, &after);
+        assert_eq!(changes, vec![("c".to_string(), Some("3".to_string())), ("b".to_string(), None)]);
+        let mut target = before.clone();
+        apply_changes(&mut target, changes);
+        assert_eq!(target, after);
+    }
+}
