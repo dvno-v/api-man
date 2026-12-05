@@ -45,10 +45,33 @@ fn resolved_rows(rows: &[KeyValue], vars: &VarMap) -> Vec<KeyValue> {
 struct HeaderBag(Vec<(String, String)>);
 
 impl HeaderBag {
+    /// Makes `value` the header's only value, in the first one's slot.
     fn set(&mut self, name: &str, value: &str) {
-        match self.0.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-            Some(slot) => *slot = (name.to_string(), value.to_string()),
+        match self.0.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some(at) => {
+                self.0[at] = (name.to_string(), value.to_string());
+                let mut index = 0;
+                self.0.retain(|(n, _)| {
+                    index += 1;
+                    index - 1 == at || !n.eq_ignore_ascii_case(name)
+                });
+            }
             None => self.0.push((name.to_string(), value.to_string())),
+        }
+    }
+
+    /// One scope's rows: the first row of a name replaces what an outer
+    /// scope set, and later rows of that name repeat the header.
+    fn set_rows(&mut self, rows: &[KeyValue]) {
+        let mut seen: Vec<String> = Vec::new();
+        for row in rows {
+            let name = row.name.to_ascii_lowercase();
+            if seen.contains(&name) {
+                self.0.push((row.name.clone(), row.value.clone()));
+            } else {
+                self.set(&row.name, &row.value);
+                seen.push(name);
+            }
         }
     }
 
@@ -313,12 +336,8 @@ pub fn build_request(
     }
 
     let mut headers = HeaderBag::default();
-    for header in resolved_rows(&collection.headers, vars) {
-        headers.set(&header.name, &header.value);
-    }
-    for header in resolved_rows(&request.headers, vars) {
-        headers.set(&header.name, &header.value);
-    }
+    headers.set_rows(&resolved_rows(&collection.headers, vars));
+    headers.set_rows(&resolved_rows(&request.headers, vars));
 
     let ancestors = collection.ancestors(&request.id);
     apply_auth(&effective_auth(request, &ancestors, collection), &mut headers, &mut url, vars);
@@ -412,6 +431,22 @@ mod tests {
         assert_eq!(sent.header("X-Id"), Some("9"));
         assert_eq!(sent.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("accept")).count(), 1);
         assert_eq!(sent.header("user-agent"), Some(USER_AGENT));
+    }
+
+    #[test]
+    fn repeated_request_headers_are_all_sent() {
+        let mut c = collection();
+        c.headers = vec![KeyValue::new("X-Tag", "default"), KeyValue::new("X-Env", "dev")];
+        let mut r = request("https://a.test");
+        r.headers = vec![KeyValue::new("X-Tag", "a"), KeyValue::new("x-tag", "b"), KeyValue::new("Authorization", "stale")];
+        r.auth = Auth::bearer("t");
+        let sent = build(&r, &c, &vars(&[]));
+        let tags: Vec<_> = sent.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("x-tag")).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(tags, ["a", "b"], "the request's rows replace the collection's, and repeat");
+        assert_eq!(sent.header("x-env"), Some("dev"));
+        let auth: Vec<_> = sent.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("authorization")).collect();
+        assert_eq!(auth.len(), 1, "auth still sets one value");
+        assert_eq!(sent.header("authorization"), Some("Bearer t"));
     }
 
     #[test]

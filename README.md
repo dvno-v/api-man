@@ -203,7 +203,9 @@ collection, so they can't end up in a commit.
   `.gitignore` excludes. Auth values typed directly into a request or the collection land in
   committed files, so point those at a variable instead.
 - Turning off TLS verification in Settings applies to the whole app and is flagged while off.
-- `Authorization` is dropped when a redirect crosses to another host.
+- `Authorization`, `Proxy-Authorization`, and `Cookie` are dropped when a redirect leaves the
+  origin: another host, another port, or https to http. Jar cookies follow their own domain
+  rules, and a response can't set a cookie for a public suffix such as `com` or `co.uk`.
 
 ## Troubleshooting
 
@@ -218,4 +220,6 @@ filesystems. Use *Reload from disk* in the collection menu or the sidebar's `…
 ## Licence
 
 MIT. The bundled fonts, Inter and JetBrains Mono, are under the SIL Open Font License; see
-`crates/app/assets/fonts/`.
+`crates/app/assets/fonts/`. The bundled public suffix list
+(`crates/core/assets/public_suffix_list.dat`, from publicsuffix.org) is under the Mozilla Public
+License 2.0.

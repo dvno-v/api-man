@@ -58,12 +58,19 @@ fn client(validate_tls: bool) -> reqwest::Client {
         .expect("HTTP client configuration is static and valid")
 }
 
+/// The public suffix list (publicsuffix.org), so a response can't set a
+/// cookie for all of `com` or `co.uk`. Snapshot in `assets/`; refresh it
+/// from https://publicsuffix.org/list/public_suffix_list.dat.
+fn suffix_list() -> publicsuffix::List {
+    include_str!("../../assets/public_suffix_list.dat").parse().expect("the bundled public suffix list parses")
+}
+
 impl Engine {
     pub fn new() -> Self {
         Engine {
             strict: client(true),
             insecure: client(false),
-            jar: Arc::new(Mutex::new(CookieStore::new())),
+            jar: Arc::new(Mutex::new(CookieStore::new().with_suffix_list(suffix_list()))),
         }
     }
 
@@ -265,12 +272,22 @@ fn rewrite_for_redirect(sent: &SentRequest, status: u16, location: &str) -> Sent
         next.remove_header("content-type");
         next.remove_header("content-length");
     }
-    // Credentials are not handed to a different host.
-    let same_host = Url::parse(&sent.url).ok().map(|u| u.host_str().map(str::to_owned)) == Url::parse(location).ok().map(|u| u.host_str().map(str::to_owned));
-    if !same_host {
-        next.remove_header("authorization");
+    // Credentials go only to the origin they were meant for: a different
+    // scheme (an https -> http downgrade included), host, or port drops them.
+    // Cookies from the jar are added back per its own domain rules.
+    let same_origin = origin(&sent.url).is_some_and(|from| origin(location) == Some(from));
+    if !same_origin {
+        for name in ["authorization", "proxy-authorization", "cookie"] {
+            next.remove_header(name);
+        }
     }
     next
+}
+
+/// Scheme, host, and port (the scheme's default if none is written).
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let url = Url::parse(url).ok()?;
+    Some((url.scheme().to_string(), url.host_str()?.to_ascii_lowercase(), url.port_or_known_default()?))
 }
 
 /// Decodes `content-encoding`, outermost first. Returns the body and whether
@@ -444,6 +461,39 @@ mod tests {
 
     fn json(response: &HttpResponse) -> serde_json::Value {
         serde_json::from_slice(&response.body).unwrap()
+    }
+
+    fn with_headers(url: &str, headers: &[(&str, &str)]) -> SentRequest {
+        SentRequest { method: "GET".into(), url: url.into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), body: None }
+    }
+
+    #[test]
+    fn redirects_keep_credentials_only_within_the_origin() {
+        let creds = [("Authorization", "Bearer t"), ("Proxy-Authorization", "Basic p"), ("Cookie", "sid=1"), ("X-Other", "kept")];
+        let keeps = |from: &str, to: &str| {
+            let next = rewrite_for_redirect(&with_headers(from, &creds), 302, to);
+            (next.header("authorization").is_some(), next.header("cookie").is_some(), next.header("proxy-authorization").is_some(), next.header("x-other").is_some())
+        };
+        assert_eq!(keeps("https://a.test/x", "https://a.test/y"), (true, true, true, true));
+        assert_eq!(keeps("http://a.test/x", "http://A.TEST:80/y"), (true, true, true, true), "default port, any case");
+        assert_eq!(keeps("https://a.test/x", "https://a.test:8443/y"), (false, false, false, true), "another port");
+        assert_eq!(keeps("https://a.test/x", "http://a.test/y"), (false, false, false, true), "a downgrade to http");
+        assert_eq!(keeps("https://a.test/x", "https://b.test/y"), (false, false, false, true), "another host");
+    }
+
+    #[test]
+    fn a_cookie_for_a_public_suffix_is_refused() {
+        let engine = Engine::new();
+        let from = Url::parse("https://shop.example.com/").unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in ["wide=1; Domain=com", "uk=1; Domain=co.uk", "mine=1; Domain=example.com"] {
+            headers.append(reqwest::header::SET_COOKIE, value.parse().unwrap());
+        }
+        engine.store_cookies(&headers, &from);
+        let names: Vec<_> = engine.cookies().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["mine"]);
+        assert_eq!(engine.cookie_header_for(&Url::parse("https://other.com/").unwrap()), None);
+        assert_eq!(engine.cookie_header_for(&Url::parse("https://api.example.com/").unwrap()).as_deref(), Some("mine=1"));
     }
 
     #[tokio::test]
