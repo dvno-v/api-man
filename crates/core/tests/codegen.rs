@@ -179,10 +179,26 @@ mod parsing {
             vec![
                 KeyValue::new("page", "1"),
                 KeyValue::new("limit", "5"),
-                KeyValue::new("q", "a%20b"),
+                KeyValue::new("q", "a b"),
                 KeyValue::new("tag", "x y"),
             ]
         );
+    }
+
+    /// Encoded text in a pasted command goes out encoded once, not twice.
+    #[test]
+    fn encoded_query_and_form_data_are_sent_as_written() {
+        use apiman_core::http::{build_request, BuildOptions};
+        use apiman_core::{Collection, VarMap};
+        let send = |command: &str| {
+            let r = parse_curl(command).unwrap();
+            let vars: VarMap = [("id".to_string(), "7".to_string())].into_iter().collect();
+            build_request(&r, &Collection::new("c", "/c".into()), &vars, &BuildOptions::default()).unwrap()
+        };
+        let sent = send("curl 'https://x.test/s?q=a%20b&plus=1%2B1&sp=a+b&v={{id}}'");
+        assert_eq!(sent.url, "https://x.test/s?q=a+b&plus=1%2B1&sp=a+b&v=7");
+        let sent = send("curl -d 'note=50%25%20off&x=1' https://x.test/f");
+        assert_eq!(sent.body_text().as_deref(), Some("note=50%25+off&x=1"));
     }
 
     #[test]
@@ -200,7 +216,7 @@ mod parsing {
         let r = parse_curl("curl --request=PATCH --url 'https://x.test/a?x=1&y=%7B%7D#frag' --header 'Accept: text/html'").unwrap();
         assert_eq!(r.method, HttpMethod::Patch);
         assert_eq!(r.url, "https://x.test/a");
-        assert_eq!(r.params, vec![KeyValue::new("x", "1"), KeyValue::new("y", "%7B%7D")]);
+        assert_eq!(r.params, vec![KeyValue::new("x", "1"), KeyValue::new("y", "{}")]);
         assert_eq!(r.headers, vec![KeyValue::new("Accept", "text/html")]);
     }
 

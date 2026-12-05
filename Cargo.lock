@@ -244,6 +244,7 @@ dependencies = [
  "md-5",
  "mime_guess",
  "notify",
+ "percent-encoding",
  "publicsuffix",
  "reqwest",
  "rquickjs",

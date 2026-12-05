@@ -33,6 +33,36 @@ impl BuildOptions {
     }
 }
 
+/// `a=1&b=x%20y` as rows, decoded as a server reads them (`+` is a space).
+/// Rows are stored decoded because the builder encodes them on send: a row
+/// kept as `x%20y` would go out as `x%2520y`. `{{var}}` has nothing to decode.
+pub fn query_rows(query: &str) -> Vec<KeyValue> {
+    url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| KeyValue::new(k, v)).collect()
+}
+
+/// One query name or value, decoded as in [`query_rows`].
+pub fn decode_query_part(text: &str) -> String {
+    percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned()
+}
+
+/// Escapes what would change a decoded name or value's meaning in a query
+/// written by hand: `%`, `&`, `#`, `+`, and `=` in a name. Everything else,
+/// `{{var}}` included, stays readable.
+pub fn encode_query_part(text: &str, is_name: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '&' => out.push_str("%26"),
+            '#' => out.push_str("%23"),
+            '+' => out.push_str("%2B"),
+            '=' if is_name => out.push_str("%3D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn resolved_rows(rows: &[KeyValue], vars: &VarMap) -> Vec<KeyValue> {
     rows.iter()
         .filter(|r| r.enabled && !r.name.trim().is_empty())

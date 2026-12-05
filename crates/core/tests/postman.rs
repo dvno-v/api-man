@@ -249,6 +249,30 @@ mod import {
         assert!(result.warnings.is_empty());
     }
 
+    /// Postman keeps the URL's text; we keep what the server reads, since the
+    /// builder encodes on send. Kept encoded, `a%20b` went out as `a%2520b`.
+    #[test]
+    fn decodes_query_params_from_raw_urls_and_query_rows() {
+        let json = json!({
+            "info": { "name": "X", "schema": "v2.1.0" },
+            "item": [
+                { "name": "Raw", "request": { "method": "GET", "url": "https://api.test/s?q=a%20b&sum=1%2B1&sp=a+b&id={{id}}" } },
+                { "name": "Rows", "request": { "method": "GET", "url": {
+                    "raw": "https://api.test/s?q=hello%20world&off=50%25",
+                    "query": [{ "key": "q", "value": "hello%20world" }, { "key": "off", "value": "50%25", "disabled": true }]
+                } } }
+            ]
+        });
+        let result = import_collection(&json.to_string()).unwrap();
+        let raw = request(&result.collection.children[0]);
+        assert_eq!(
+            raw.params,
+            vec![KeyValue::new("q", "a b"), KeyValue::new("sum", "1+1"), KeyValue::new("sp", "a b"), KeyValue::new("id", "{{id}}")]
+        );
+        let rows = request(&result.collection.children[1]);
+        assert_eq!(rows.params, vec![KeyValue::new("q", "hello world"), KeyValue::new("off", "50%").disabled()]);
+    }
+
     #[test]
     fn reads_v2_0_object_style_auth() {
         let json = json!({
@@ -475,7 +499,45 @@ mod round_trip {
             doc["item"][1]["event"][0]["script"]["exec"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
         let script = script.join("\n");
         assert!(script.contains("pm.test(\"res.code === 200\""), "{script}");
-        assert!(script.contains("pm.expect(res.code === 200).to.be.ok;"));
+        assert!(script.contains("const res = pm.response;"), "{script}");
+    }
+
+    /// Postman has no `res`: the exported tests must define their own, and
+    /// keep api-man's rule that an expression with no value passes.
+    #[test]
+    fn exported_asserts_run_without_a_global_res() {
+        use apiman_core::scripting::{run_post_response, ScriptInfo};
+        use apiman_core::{HttpResponse, SentRequest, VariableScopes};
+        let mut source = import_collection(&postman_export()).unwrap().collection;
+        request_mut(&mut source.children[1]).asserts = vec![
+            "res.code === 200".into(),
+            "res.code === 404".into(),
+            "pm.expect(res.code).to.equal(200)".into(),
+            "void res.code // nothing to check".into(),
+        ];
+        request_mut(&mut source.children[1]).scripts.post = String::new();
+        let doc: Value = serde_json::from_str(&export_collection(&source)).unwrap();
+        let exec: Vec<&str> = doc["item"][1]["event"][0]["script"]["exec"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        // Shadow the engine's own `res`, as Postman would lack it.
+        let code = format!("const res = undefined;\n{}", exec.join("\n"));
+        let response = HttpResponse { status: 200, ..HttpResponse::default() };
+        let outcome =
+            run_post_response(&code, &[], &VariableScopes::default(), &SentRequest::default(), &response, &ScriptInfo::default(), None);
+        assert_eq!(outcome.error, None);
+        let passed: Vec<bool> = outcome.tests.iter().map(|t| t.passed).collect();
+        assert_eq!(passed, [true, false, true, true], "{:?}", outcome.tests);
+    }
+
+    #[test]
+    fn query_params_survive_a_round_trip() {
+        let mut source = import_collection(&postman_export()).unwrap().collection;
+        let params = vec![KeyValue::new("q", "a&b=c #1"), KeyValue::new("off", "50% + more"), KeyValue::new("k=y", "{{v}}")];
+        request_mut(&mut source.children[1]).params = params.clone();
+        let doc: Value = serde_json::from_str(&export_collection(&source)).unwrap();
+        let raw = doc["item"][1]["request"]["url"]["raw"].as_str().unwrap();
+        assert!(raw.ends_with("?q=a%26b=c %231&off=50%25 %2B more&k%3Dy={{v}}"), "{raw}");
+        let again = import_collection(&export_collection(&source)).unwrap().collection;
+        assert_eq!(request(&again.children[1]).params, params);
     }
 
     #[test]
@@ -486,7 +548,7 @@ mod round_trip {
         let again = import_collection(&export_collection(&source)).unwrap();
         let login = request(&folder(&again.collection.children[0]).children[0]);
         assert!(login.scripts.post.starts_with("pm.test(\"got a token\""));
-        assert!(login.scripts.post.contains("});\n\npm.test(\"res.code === 200\""));
+        assert!(login.scripts.post.contains("});\n\n// api-man asserts"), "{}", login.scripts.post);
     }
 
     #[test]

@@ -138,19 +138,7 @@ pub fn split_query(url: &str) -> Option<(String, Vec<KeyValue>)> {
         Some(h) => (&rest[..h], &rest[h..]),
         None => (rest, ""),
     };
-    let rows = query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let decode = |s: &str| {
-                let plus = s.replace('+', " ");
-                url::form_urlencoded::parse(format!("x={plus}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or(plus)
-            };
-            KeyValue::new(decode(k), decode(v))
-        })
-        .collect();
-    Some((format!("{base}{fragment}"), rows))
+    Some((format!("{base}{fragment}"), apiman_core::http::build::query_rows(query)))
 }
 
 fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette) {

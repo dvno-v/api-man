@@ -18,6 +18,7 @@ rquickjs = "0.15"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 url = "2"
+percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fastrand = "2"
 thiserror = "2"

@@ -5,6 +5,8 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::http::build::encode_query_part;
+
 use crate::model::{
     ApiKeyPlacement, Auth, AuthType, Body, BodyType, Collection, Environment, FolderNode,
     KeyValue, RequestNode, Scripts, TreeNode,
@@ -131,17 +133,28 @@ fn export_scripts(scripts: &Scripts) -> Option<Value> {
     if events.is_empty() { None } else { Some(Value::Array(events)) }
 }
 
-/// Declarative asserts have no Postman equivalent, so they become a test script.
+/// Declarative asserts have no Postman equivalent, so they become a test
+/// script. Postman has no `res`, so each test defines it, and keeps the
+/// rule that an expression with no value passes unless it throws.
 fn asserts_as_script(request: &RequestNode) -> String {
-    request
+    let tests: Vec<String> = request
         .asserts
         .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
         .map(|expression| {
             let name = serde_json::to_string(expression).unwrap_or_default();
-            format!("pm.test({name}, function () {{\n    pm.expect({expression}).to.be.ok;\n}});")
+            // A line comment would swallow the closing parenthesis.
+            let end = if expression.contains("//") { "\n    " } else { "" };
+            format!(
+                "pm.test({name}, function () {{\n    const res = pm.response;\n    const value = ({expression}{end});\n    if (value !== undefined) pm.expect(value).to.be.ok;\n}});"
+            )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    if tests.is_empty() {
+        return String::new();
+    }
+    format!("// api-man asserts: each passes when truthy, or when it has no value and doesn't throw.\n{}", tests.join("\n"))
 }
 
 /// `raw` carries the whole URL so `{{var}}` tokens stay readable in Postman.
@@ -150,14 +163,20 @@ fn export_url(request: &RequestNode) -> Value {
         .params
         .iter()
         .filter(|p| p.enabled && !p.name.is_empty())
-        .map(|p| format!("{}={}", p.name, p.value))
+        .map(|p| format!("{}={}", encode_query_part(&p.name, true), encode_query_part(&p.value, false)))
         .collect::<Vec<_>>()
         .join("&");
 
     let mut out = Map::new();
     let raw = if query.is_empty() { request.url.clone() } else { format!("{}?{query}", request.url) };
     out.insert("raw".into(), Value::String(raw));
-    let rows = key_values(&request.params);
+    // Postman's rows hold the text as it appears in the URL.
+    let encoded: Vec<KeyValue> = request
+        .params
+        .iter()
+        .map(|p| KeyValue { name: encode_query_part(&p.name, true), value: encode_query_part(&p.value, false), ..p.clone() })
+        .collect();
+    let rows = key_values(&encoded);
     if !rows.is_empty() {
         out.insert("query".into(), Value::Array(rows));
     }

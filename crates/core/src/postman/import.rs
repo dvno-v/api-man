@@ -83,15 +83,17 @@ fn params_from_raw(raw: &str) -> Vec<KeyValue> {
     let Some((_, query)) = raw.split_once('?') else { return Vec::new() };
     // A fragment is not part of the query.
     let query = query.split_once('#').map_or(query, |(q, _)| q);
-    query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            // Left encoded on purpose: `{{var}}` tokens must survive intact.
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            KeyValue::new(name, value)
-        })
-        .collect()
+    crate::http::build::query_rows(query)
+}
+
+/// Postman's query rows hold the text as it appears in the URL, so `%20`
+/// and `+` are still encoded; ours hold what the server reads.
+fn decoded_rows(mut rows: Vec<KeyValue>) -> Vec<KeyValue> {
+    for row in &mut rows {
+        row.name = crate::http::build::decode_query_part(&row.name);
+        row.value = crate::http::build::decode_query_part(&row.value);
+    }
+    rows
 }
 
 fn join_parts(value: Option<&Value>, separator: &str) -> String {
@@ -139,7 +141,7 @@ fn query_params(url: Option<&Value>) -> Vec<KeyValue> {
     match url {
         Some(Value::String(raw)) => params_from_raw(raw),
         Some(Value::Object(parts)) => match parts.get("query") {
-            Some(Value::Array(rows)) if !rows.is_empty() => key_values(parts.get("query")),
+            Some(Value::Array(rows)) if !rows.is_empty() => decoded_rows(key_values(parts.get("query"))),
             _ => params_from_raw(parts.get("raw").and_then(Value::as_str).unwrap_or("")),
         },
         _ => Vec::new(),

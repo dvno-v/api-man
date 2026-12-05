@@ -484,15 +484,9 @@ fn split_query(url: &str) -> (String, Vec<KeyValue>) {
     (base.to_string(), pairs(query))
 }
 
-/// `a=b&c=d` as rows, left encoded so `{{var}}` tokens survive.
+/// `a=b&c=d` as rows, decoded: the builder encodes them again on send.
 fn pairs(text: &str) -> Vec<KeyValue> {
-    text.split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            KeyValue::new(name, value)
-        })
-        .collect()
+    crate::http::build::query_rows(text)
 }
 
 fn looks_like_form_pairs(text: &str) -> bool {
