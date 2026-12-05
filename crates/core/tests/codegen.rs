@@ -37,7 +37,8 @@ mod snippets {
         let text = snippet(SnippetLang::Curl, &post_json());
         assert!(text.starts_with("curl -X POST 'https://api.test/users' \\\n"), "{text}");
         assert!(text.contains("  -H 'Content-Type: application/json' \\\n"));
-        assert!(text.ends_with(r#"--data-raw '{"name":"O'\''Brien","quote":"say \"hi\""}'"#), "{text}");
+        // Backslashes go outside the quotes too, for fish.
+        assert!(text.ends_with(r#"--data-raw '{"name":"O'\''Brien","quote":"say '\\'"hi'\\'""}'"#), "{text}");
     }
 
     #[test]
@@ -84,6 +85,50 @@ mod snippets {
     fn non_utf8_bodies_are_rendered_lossily() {
         let sent = SentRequest { body: Some(Arc::new(vec![b'a', 0xff, b'b'])), ..post_json() };
         assert!(snippet(SnippetLang::Curl, &sent).contains("--data-raw 'a\u{fffd}b'"));
+    }
+}
+
+mod quoting {
+    use super::*;
+    use apiman_core::codegen::sh;
+
+    const NASTY: &[&str] = &[
+        r"\'; echo INJECTED; echo \'",
+        r"ends with a backslash\",
+        r"\\'$(echo INJECTED)`echo INJECTED`",
+        "two\nlines and a tab\t",
+        "$HOME %s {{var}} \"double\" 'single'",
+    ];
+
+    /// Each installed shell must print the value back, byte for byte.
+    #[test]
+    fn quoted_values_are_literal_in_bash_zsh_and_fish() {
+        let mut tried = 0;
+        for shell in ["bash", "zsh", "fish", "sh"] {
+            let Ok(probe) = std::process::Command::new(shell).arg("-c").arg("true").output() else { continue };
+            if !probe.status.success() {
+                continue;
+            }
+            tried += 1;
+            for value in NASTY {
+                let out = std::process::Command::new(shell).arg("-c").arg(format!("printf '%s' {}", sh(value))).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), *value, "{shell} read {} wrongly", sh(value));
+            }
+        }
+        assert!(tried > 0, "no shell to test with");
+    }
+
+    #[test]
+    fn a_crafted_header_survives_a_round_trip() {
+        let sent = SentRequest {
+            method: "POST".into(),
+            url: "https://x.test/a".into(),
+            headers: vec![("X-Note".into(), NASTY[0].into())],
+            body: Some(Arc::new(NASTY[2].as_bytes().to_vec())),
+        };
+        let parsed = parse_curl(&snippet(SnippetLang::Curl, &sent)).unwrap();
+        assert_eq!(parsed.headers, vec![KeyValue::new("X-Note", NASTY[0])]);
+        assert_eq!(parsed.body.text, NASTY[2]);
     }
 }
 
@@ -301,5 +346,30 @@ mod parsing {
         assert_eq!(r.url, "https://api.test/users");
         assert_eq!(r.params, vec![KeyValue::new("limit", "2")]);
         assert_eq!(r.headers, vec![KeyValue::new("Accept", "*/*")]);
+    }
+}
+
+mod sign_in {
+    use super::*;
+
+    /// Digest and the rest never send the password; Basic does. Importing
+    /// them as Basic would leak it, so the import refuses and says why.
+    #[test]
+    fn other_schemes_are_refused_not_turned_into_basic() {
+        for flags in ["--digest", "--ntlm", "--negotiate", "--anyauth", "--aws-sigv4 aws:amz:us-east-1:s3"] {
+            let err = parse_curl(&format!("curl {flags} -u admin:pw http://192.168.1.1/api")).unwrap_err();
+            assert!(err.contains("doesn't support"), "{flags}: {err}");
+        }
+        let r = parse_curl("curl --digest --basic -u admin:pw http://x.test/").unwrap();
+        assert_eq!(r.auth.kind, AuthType::Basic, "a later --basic wins, as in curl");
+        assert_eq!(parse_curl("curl -u admin:pw http://x.test/").unwrap().auth.kind, AuthType::Basic);
+    }
+
+    #[test]
+    fn a_get_with_a_body_stays_a_get() {
+        let sent = SentRequest { method: "GET".into(), url: "https://x.test/search".into(), headers: vec![], body: Some(Arc::new(b"{}".to_vec())) };
+        let text = snippet(SnippetLang::Curl, &sent);
+        assert!(text.starts_with("curl -X GET "), "{text}");
+        assert_eq!(parse_curl(&text).unwrap().method, HttpMethod::Get);
     }
 }

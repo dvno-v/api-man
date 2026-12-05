@@ -320,6 +320,8 @@ pub fn export_collection(collection: &Collection) -> String {
     pretty(&Value::Object(doc))
 }
 
+/// Secret values are left blank: an export is a file to hand to someone,
+/// and the secrets were kept out of the shared files for a reason.
 pub fn export_environment(env: &Environment) -> String {
     let values: Vec<Value> = env
         .values
@@ -327,7 +329,7 @@ pub fn export_environment(env: &Environment) -> String {
         .map(|value| {
             json!({
                 "key": value.name,
-                "value": value.value,
+                "value": if value.secret { "" } else { value.value.as_str() },
                 "enabled": value.enabled,
                 "type": if value.secret { "secret" } else { "default" }
             })

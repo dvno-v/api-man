@@ -1640,7 +1640,13 @@ impl App {
         let Some(path) = rfd::FileDialog::new().set_title("Export as a Postman environment").set_file_name(name).add_filter("JSON", &["json"]).save_file() else {
             return;
         };
+        let secrets = env.values.iter().filter(|v| v.secret && !v.value.is_empty()).count();
         match std::fs::write(&path, postman::export_environment(&env)) {
+            Ok(()) if secrets > 0 => self.toast(
+                ToastKind::Success,
+                format!("Exported \u{201c}{}\u{201d} without its secrets", env.name),
+                format!("{secrets} secret value{} left blank. {}", if secrets == 1 { " was" } else { "s were" }, path.display()),
+            ),
             Ok(()) => self.toast(ToastKind::Success, format!("Exported \u{201c}{}\u{201d}", env.name), path.display().to_string()),
             Err(e) => self.error(format!("Could not write {}: {e}", path.display())),
         }

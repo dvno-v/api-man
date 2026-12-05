@@ -1,6 +1,6 @@
 //! Code snippets for a built request, and importing a pasted cURL command.
 
-use crate::model::{Auth, Body, BodyType, HttpMethod, KeyValue, RequestNode, SentRequest};
+use crate::model::{Auth, AuthType, Body, BodyType, HttpMethod, KeyValue, RequestNode, SentRequest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SnippetLang {
@@ -35,9 +35,24 @@ impl SnippetLang {
 // Snippets
 // ---------------------------------------------------------------------------
 
-/// POSIX single-quoting: everything literal, `'` written as `'\''`.
-fn sh(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+/// Single-quoting that every common shell reads the same way. In bash, zsh,
+/// and sh a single-quoted string is all literal, but fish treats `\'` and
+/// `\\` inside one as escapes, so a value with a backslash could end the
+/// string early and run the rest. Both `'` and `\` are written outside the
+/// quotes instead: `'\''` and `'\\'`, which all of them read as the
+/// character itself.
+pub fn sh(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// A double-quoted string literal valid in both JavaScript and Python.
@@ -58,7 +73,8 @@ fn shell_lines(first: String, rest: Vec<String>) -> String {
 fn curl(sent: &SentRequest) -> String {
     let method = sent.method.to_ascii_uppercase();
     let first = match method.as_str() {
-        "GET" => format!("curl {}", sh(&sent.url)),
+        // With data and no -X, curl would send a POST.
+        "GET" if sent.body.is_none() => format!("curl {}", sh(&sent.url)),
         // `-X HEAD` makes curl wait for a body that never comes.
         "HEAD" => format!("curl --head {}", sh(&sent.url)),
         _ => format!("curl -X {method} {}", sh(&sent.url)),
@@ -344,7 +360,6 @@ const LONG_IGNORED_WITH_VALUE: &[&str] = &[
     "netrc-file",
     "output-dir",
     "variable",
-    "aws-sigv4",
     "data-urlencode-file",
 ];
 
@@ -363,6 +378,10 @@ struct Parsed {
     data: Vec<DataPart>,
     form: Vec<KeyValue>,
     auth: Option<Auth>,
+    /// A sign-in scheme other than Basic (`--digest`, ...), which api-man
+    /// can't do. Its `-u` credentials must not quietly become Basic auth,
+    /// which sends the password itself.
+    other_scheme: Option<String>,
     get: bool,
     head: bool,
 }
@@ -436,6 +455,18 @@ fn long_option(parsed: &mut Parsed, name: &str, value: Option<&str>) -> Result<b
         "form-string" => add_form(parsed, &need(value)?, true),
         "user" => set_basic(parsed, &need(value)?),
         "oauth2-bearer" => parsed.auth = Some(Auth::bearer(need(value)?)),
+        "basic" => {
+            parsed.other_scheme = None;
+            return Ok(false);
+        }
+        "digest" | "ntlm" | "ntlm-wb" | "negotiate" | "anyauth" => {
+            parsed.other_scheme = Some(format!("--{name}"));
+            return Ok(false);
+        }
+        "aws-sigv4" => {
+            need(value)?;
+            parsed.other_scheme = Some("--aws-sigv4".into());
+        }
         "user-agent" => parsed.headers.push(KeyValue::new("User-Agent", need(value)?)),
         "cookie" => parsed.headers.push(KeyValue::new("Cookie", need(value)?)),
         "referer" => parsed.headers.push(KeyValue::new("Referer", need(value)?)),
@@ -646,6 +677,14 @@ pub fn parse_curl(command: &str) -> Result<RequestNode, String> {
                 }
             };
         }
+    }
+
+    if let Some(scheme) = &parsed.other_scheme
+        && parsed.auth.as_ref().is_some_and(|a| a.kind == AuthType::Basic)
+    {
+        return Err(format!(
+            "This command signs in with {scheme}, which api-man doesn't support. Importing it as Basic auth would send the password itself, so nothing was imported. Remove {scheme} and -u to import the rest."
+        ));
     }
 
     Ok(RequestNode {

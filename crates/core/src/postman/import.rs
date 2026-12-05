@@ -275,6 +275,10 @@ fn convert_body(body: Option<&Value>, warnings: &mut Vec<String>, place: &str) -
     let Some(mode) = body.get("mode").and_then(Value::as_str).filter(|m| !m.is_empty()) else {
         return Body::none();
     };
+    if is_true(body.get("disabled")) {
+        warnings.push(format!("{place}: the body was disabled in Postman, so it wasn't imported."));
+        return Body::none();
+    }
 
     match mode {
         "raw" => {
@@ -344,6 +348,13 @@ fn convert_scripts(events: Option<&Value>) -> Scripts {
         if code.trim().is_empty() {
             continue;
         }
+        // Postman doesn't run a disabled script. Kept, but as comments.
+        let code = if is_true(event.get("disabled")) {
+            let lines: Vec<String> = code.lines().map(|l| format!("// {l}")).collect();
+            format!("// Disabled in Postman, so not run:\n{}", lines.join("\n"))
+        } else {
+            code
+        };
         match event.get("listen").and_then(Value::as_str) {
             Some("prerequest") => scripts.pre = code,
             Some("test") => scripts.post = code,

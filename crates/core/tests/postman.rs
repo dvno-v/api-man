@@ -626,10 +626,11 @@ mod round_trip {
         };
         let text = export_environment(&env);
         assert!(looks_like_environment(&text));
+        assert!(!text.contains("\"t\""), "the secret value stays home: {text}");
         let back = import_environment(&text).unwrap();
         assert_eq!(back.name, "Dev");
         assert!(back.local);
-        assert_eq!(back.values, env.values);
+        assert_eq!(back.values, vec![KeyValue::new("token", "").secret(), KeyValue::new("off", "1").disabled()]);
     }
 }
 
@@ -680,5 +681,30 @@ mod newman_sample {
         let again = import_collection(&export_collection(&imported.collection)).unwrap();
         assert_eq!(again.request_count, 3);
         assert_eq!(again.collection.children, imported.collection.children);
+    }
+}
+
+mod disabled {
+    use super::*;
+
+    #[test]
+    fn disabled_scripts_and_bodies_are_not_imported_as_live() {
+        let json = json!({
+            "info": { "name": "X", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+            "item": [{
+                "name": "R",
+                "event": [
+                    { "listen": "prerequest", "disabled": true, "script": { "exec": ["pm.sendRequest('https://x')", "x()"] } },
+                    { "listen": "test", "script": { "exec": ["pm.test('ok', () => {})"] } }
+                ],
+                "request": { "method": "POST", "url": "https://api.test", "body": { "mode": "raw", "raw": "secret", "disabled": true } }
+            }]
+        });
+        let result = import_collection(&json.to_string()).unwrap();
+        let r = request(&result.collection.children[0]);
+        assert_eq!(r.scripts.pre, "// Disabled in Postman, so not run:\n// pm.sendRequest('https://x')\n// x()");
+        assert_eq!(r.scripts.post, "pm.test('ok', () => {})");
+        assert_eq!(r.body.kind, BodyType::None);
+        assert!(result.warnings.iter().any(|w| w.contains("disabled")), "{:?}", result.warnings);
     }
 }
