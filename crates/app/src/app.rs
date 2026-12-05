@@ -619,6 +619,21 @@ impl App {
             }
         }
         self.sweep_images();
+        self.allow_picked_files();
+    }
+
+    /// Files chosen with a file button may be uploaded from this computer.
+    fn allow_picked_files(&mut self) {
+        let picked = crate::ui::kv::take_picked_files(&self.ctx);
+        let mut settings = self.app_state.settings.clone();
+        for path in picked {
+            if !settings.allowed_files.contains(&path) {
+                settings.allowed_files.push(path);
+            }
+        }
+        if settings != self.app_state.settings {
+            self.apply(Action::SetSettings(settings));
+        }
     }
 
     /// Saves edits made in the collection and environment modals once typing pauses.

@@ -11,7 +11,7 @@ fn scopes() -> VariableScopes {
 }
 
 fn sent() -> SentRequest {
-    SentRequest { method: "GET".into(), url: "https://api.test/v1".into(), headers: vec![], body: None }
+    SentRequest { method: "GET".into(), url: "https://api.test/v1".into(), ..SentRequest::default() }
 }
 
 fn response_with(status: u16, status_text: &str, body: &str) -> HttpResponse {

@@ -24,12 +24,15 @@ pub struct BuildError(pub String);
 /// Multipart bodies need a boundary; the caller supplies one so this stays deterministic.
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
+    /// Files outside the collection that may be read: those chosen with a
+    /// file button on this computer ([`crate::RequestSettings::allowed_files`]).
+    pub allowed_files: Vec<PathBuf>,
     pub multipart_boundary: Option<String>,
 }
 
 impl BuildOptions {
     pub fn random() -> Self {
-        BuildOptions { multipart_boundary: Some(format!("----apiman{}", uuid::Uuid::new_v4().simple())) }
+        BuildOptions { multipart_boundary: Some(format!("----apiman{}", uuid::Uuid::new_v4().simple())), allowed_files: Vec::new() }
     }
 }
 
@@ -105,6 +108,10 @@ impl HeaderBag {
         }
     }
 
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
     fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
@@ -137,7 +144,9 @@ pub fn auth_source(request: &RequestNode, ancestors: &[&FolderNode]) -> Option<S
     Some("the collection".to_string())
 }
 
-fn apply_auth(auth: &Auth, headers: &mut HeaderBag, url: &mut Url, vars: &VarMap) {
+/// Applies the auth. Returns the name of a header it put a credential in
+/// under a name of the user's choosing (an API key's).
+fn apply_auth(auth: &Auth, headers: &mut HeaderBag, url: &mut Url, vars: &VarMap) -> Option<String> {
     let v = |value: &str| interpolate(value, vars);
     match auth.kind {
         AuthType::Bearer => {
@@ -154,18 +163,22 @@ fn apply_auth(auth: &Auth, headers: &mut HeaderBag, url: &mut Url, vars: &VarMap
         AuthType::ApiKey => {
             let key = v(&auth.key);
             if key.is_empty() {
-                return;
+                return None;
             }
             let value = v(&auth.value);
             match auth.placement.unwrap_or_default() {
                 ApiKeyPlacement::Query => {
                     url.query_pairs_mut().append_pair(&key, &value);
                 }
-                ApiKeyPlacement::Header => headers.set(&key, &value),
+                ApiKeyPlacement::Header => {
+                    headers.set(&key, &value);
+                    return Some(key);
+                }
             }
         }
         AuthType::None | AuthType::Inherit => {}
     }
+    None
 }
 
 fn resolve_file(path: &str, root: &Path) -> PathBuf {
@@ -177,14 +190,26 @@ fn resolve_file(path: &str, root: &Path) -> PathBuf {
     if expanded.is_absolute() { expanded } else { root.join(expanded) }
 }
 
-fn read_file(path: &str, root: &Path) -> Result<(PathBuf, Vec<u8>), BuildError> {
+/// Reads a file to upload. Only files inside the collection folder, or ones
+/// chosen with a file button on this computer, may be read: otherwise a
+/// collection you were sent (or imported) could name `~/.ssh/id_rsa` and
+/// post it wherever its URL points as soon as you press Send.
+fn read_file(path: &str, root: &Path, allowed: &[PathBuf]) -> Result<(PathBuf, Vec<u8>), BuildError> {
     if path.trim().is_empty() {
         return Err(BuildError("No file chosen for the request body".into()));
     }
     let full = resolve_file(path, root);
-    std::fs::read(&full)
-        .map(|bytes| (full.clone(), bytes))
-        .map_err(|e| BuildError(format!("Could not read {}: {e}", full.display())))
+    let unreadable = |e: std::io::Error| BuildError(format!("Could not read {}: {e}", full.display()));
+    // Links resolved first: one inside the collection may point anywhere.
+    let real = std::fs::canonicalize(&full).map_err(unreadable)?;
+    let inside = std::fs::canonicalize(root).is_ok_and(|root| real.starts_with(root));
+    if !inside && !allowed.contains(&real) {
+        return Err(BuildError(format!(
+            "Not sending {}: it's outside the collection folder, and a collection can't pick files from elsewhere on your computer. Choose it with the file button to allow it on this computer, or move it into the collection.",
+            full.display()
+        )));
+    }
+    std::fs::read(&real).map(|bytes| (full.clone(), bytes)).map_err(unreadable)
 }
 
 fn content_type_for(kind: BodyType) -> Option<&'static str> {
@@ -258,7 +283,7 @@ fn build_body(
             for field in resolved_rows(&body.fields, vars) {
                 out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                 if field.file {
-                    let (path, bytes) = read_file(&field.value, root)?;
+                    let (path, bytes) = read_file(&field.value, root, &options.allowed_files)?;
                     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let mime = mime_guess::from_path(&path).first_or_octet_stream();
                     out.extend_from_slice(
@@ -283,15 +308,24 @@ fn build_body(
                 }
             }
             out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-            if !headers.has("content-type") {
-                headers.set("Content-Type", &format!("multipart/form-data; boundary={boundary}"));
+            // A multipart type set by hand still needs the boundary, or the
+            // server can't find the parts.
+            let by_hand = headers.get("content-type").map(str::to_string);
+            match by_hand {
+                Some(ct) if ct.to_ascii_lowercase().starts_with("multipart/") && !ct.to_ascii_lowercase().contains("boundary=") => {
+                    headers.set("Content-Type", &format!("{}; boundary={boundary}", ct.trim_end().trim_end_matches(';')));
+                }
+                Some(_) => {}
+                None => headers.set("Content-Type", &format!("multipart/form-data; boundary={boundary}")),
             }
             Ok(Some(out))
         }
 
         BodyType::Binary => {
-            let (_, bytes) = read_file(&interpolate(&body.file, vars), root)?;
-            set_type(headers, BodyType::Binary);
+            let (path, bytes) = read_file(&interpolate(&body.file, vars), root, &options.allowed_files)?;
+            if !headers.has("content-type") {
+                headers.set("Content-Type", mime_guess::from_path(&path).first_or_octet_stream().essence_str());
+            }
             Ok(Some(bytes))
         }
     }
@@ -344,6 +378,13 @@ pub fn build_request(
         return Err(BuildError("Request has no URL".into()));
     }
 
+    if !resolved.runaway.is_empty() {
+        let names: Vec<String> = resolved.runaway.iter().map(|n| format!("{{{{{n}}}}}")).collect();
+        return Err(BuildError(format!(
+            "{} keeps growing as it's filled in (does it refer to itself?), so it wasn't",
+            names.join(", ")
+        )));
+    }
     // A leftover `{{name}}` would be percent-encoded into the host and the
     // request sent somewhere meaningless. Refuse instead.
     if !resolved.missing.is_empty() {
@@ -370,7 +411,7 @@ pub fn build_request(
     headers.set_rows(&resolved_rows(&request.headers, vars));
 
     let ancestors = collection.ancestors(&request.id);
-    apply_auth(&effective_auth(request, &ancestors, collection), &mut headers, &mut url, vars);
+    let credential = apply_auth(&effective_auth(request, &ancestors, collection), &mut headers, &mut url, vars);
 
     let body = build_body(request, &mut headers, vars, &collection.root_dir, options)?;
 
@@ -386,6 +427,7 @@ pub fn build_request(
         url: url.to_string(),
         headers: headers.0,
         body: body.map(Arc::new),
+        credential_headers: credential.into_iter().collect(),
     })
 }
 
@@ -409,7 +451,7 @@ mod tests {
     }
 
     fn build(r: &RequestNode, c: &Collection, v: &VarMap) -> SentRequest {
-        build_request(r, c, v, &BuildOptions { multipart_boundary: Some("B".into()) }).unwrap()
+        build_request(r, c, v, &BuildOptions { multipart_boundary: Some("B".into()), ..BuildOptions::default() }).unwrap()
     }
 
     fn body_text(sent: &SentRequest) -> String {
@@ -577,10 +619,85 @@ mod tests {
         r.body = Body { kind: BodyType::Binary, file: "pic.png".into(), ..Body::default() };
         let sent = build(&r, &c, &VarMap::new());
         assert_eq!(sent.body.as_deref().map(Vec::as_slice), Some(&[1u8, 2, 3][..]));
-        assert_eq!(sent.header("content-type"), Some("application/octet-stream"));
+        assert_eq!(sent.header("content-type"), Some("image/png"), "guessed from the name");
 
         r.body.file = "missing.bin".into();
         assert!(build_request(&r, &c, &VarMap::new(), &BuildOptions::default()).unwrap_err().0.contains("Could not read"));
+    }
+
+    /// A collection you were sent can't read files from elsewhere on your
+    /// computer: not by absolute path, `~`, `..`, a variable, or a link.
+    #[test]
+    fn uploads_come_from_the_collection_or_your_own_choice() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("id_rsa");
+        std::fs::write(&secret, "PRIVATE KEY").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("col");
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::write(root.join("files/ok.txt"), "fine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, root.join("files/link")).unwrap();
+        let mut c = collection();
+        c.root_dir = root.clone();
+        let send = |path: &str, allowed: &[PathBuf]| {
+            let mut r = request("https://a.test");
+            r.body = Body { kind: BodyType::Binary, file: path.into(), ..Body::default() };
+            let options = BuildOptions { allowed_files: allowed.to_vec(), ..BuildOptions::default() };
+            build_request(&r, &c, &vars(&[("key", secret.to_str().unwrap())]), &options).map(|s| s.body.unwrap().to_vec()).map_err(|e| e.0)
+        };
+        assert_eq!(send("files/ok.txt", &[]).unwrap(), b"fine");
+        assert_eq!(send("./files/../files/ok.txt", &[]).unwrap(), b"fine");
+        let up = "../".repeat(root.components().count() - 1);
+        let relative_out = format!("{up}{}", secret.strip_prefix("/").unwrap().display());
+        for path in [secret.to_str().unwrap(), "{{key}}", relative_out.as_str(), "files/link"] {
+            let err = send(path, &[]).unwrap_err();
+            assert!(err.contains("outside the collection folder"), "{path}: {err}");
+        }
+        let chosen = std::fs::canonicalize(&secret).unwrap();
+        assert_eq!(send(secret.to_str().unwrap(), std::slice::from_ref(&chosen)).unwrap(), b"PRIVATE KEY", "chosen on this computer");
+        assert_eq!(send("files/link", &[chosen]).unwrap(), b"PRIVATE KEY");
+
+        // The same rule for a multipart file field.
+        let mut r = request("https://a.test");
+        r.body = Body::fields(BodyType::Form, vec![KeyValue { file: true, ..KeyValue::new("f", secret.to_str().unwrap()) }]);
+        assert!(build_request(&r, &c, &VarMap::new(), &BuildOptions::default()).unwrap_err().0.contains("outside"));
+    }
+
+    #[test]
+    fn a_multipart_type_set_by_hand_gets_the_boundary() {
+        let mut r = request("https://a.test");
+        r.body = Body::fields(BodyType::Form, vec![KeyValue::new("a", "1")]);
+        for (typed, sent) in [
+            ("multipart/form-data", "multipart/form-data; boundary=B"),
+            ("multipart/mixed;", "multipart/mixed; boundary=B"),
+            ("multipart/form-data; boundary=mine", "multipart/form-data; boundary=mine"),
+            ("text/plain", "text/plain"),
+        ] {
+            r.headers = vec![KeyValue::new("Content-Type", typed)];
+            assert_eq!(build(&r, &collection(), &VarMap::new()).header("content-type"), Some(sent));
+        }
+    }
+
+    #[test]
+    fn a_variable_that_refers_to_itself_is_refused_not_expanded() {
+        let mut r = request("https://a.test/{{a}}");
+        let looping = vars(&[("a", &"{{a}}".repeat(20))]);
+        let started = std::time::Instant::now();
+        let err = build_request(&r, &collection(), &looping, &BuildOptions::default()).unwrap_err().0;
+        assert!(err.contains("{{a}} keeps growing"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Through a header too, where nothing checks for leftovers.
+        r.url = "https://a.test".into();
+        r.headers = vec![KeyValue::new("X", "{{a}}")];
+        let started = std::time::Instant::now();
+        let sent = build_request(&r, &collection(), &looping, &BuildOptions::default()).unwrap();
+        assert!(sent.header("x").unwrap().len() < 4 << 20);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Nesting that only looks deep still fills in.
+        let nested = vars(&[("url", "{{scheme}}://{{host}}"), ("scheme", "https"), ("host", "{{sub}}.test"), ("sub", "api")]);
+        r.url = "{{url}}/v1".into();
+        assert_eq!(build(&r, &collection(), &nested).url, "https://api.test/v1");
     }
 
     #[test]

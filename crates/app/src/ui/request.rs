@@ -606,6 +606,7 @@ fn body(ui: &mut Ui, id: &str, draft: &mut RequestNode, kv_id: Id, lookup: &VarL
             ui.horizontal(|ui| {
                 if widgets::button(ui, Some(icon::FOLDER_OPEN), "Choose file…", Kind::Ghost).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_directory(root).pick_file() {
+                        crate::ui::kv::note_picked_file(ui.ctx(), &path);
                         let stored = path.strip_prefix(root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string_lossy().into_owned());
                         draft.body.file = stored;
                     }

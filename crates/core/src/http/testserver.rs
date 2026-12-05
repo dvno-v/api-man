@@ -104,6 +104,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                 "method": req.method,
                 "url": req.target,
                 "headers": headers,
+                "all_headers": req.headers,
                 "body": String::from_utf8_lossy(&req.body),
             });
             (200, vec![("content-type", json.into())], body.to_string().into_bytes())

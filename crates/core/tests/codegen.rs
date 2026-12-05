@@ -9,6 +9,7 @@ fn get() -> SentRequest {
         url: "https://api.test/users?limit=2".into(),
         headers: vec![("Accept".into(), "*/*".into())],
         body: None,
+        ..SentRequest::default()
     }
 }
 
@@ -21,6 +22,7 @@ fn post_json() -> SentRequest {
             ("Authorization".into(), "Bearer abc".into()),
         ],
         body: Some(Arc::new(br#"{"name":"O'Brien","quote":"say \"hi\""}"#.to_vec())),
+        ..SentRequest::default()
     }
 }
 
@@ -125,6 +127,7 @@ mod quoting {
             url: "https://x.test/a".into(),
             headers: vec![("X-Note".into(), NASTY[0].into())],
             body: Some(Arc::new(NASTY[2].as_bytes().to_vec())),
+            ..SentRequest::default()
         };
         let parsed = parse_curl(&snippet(SnippetLang::Curl, &sent)).unwrap();
         assert_eq!(parsed.headers, vec![KeyValue::new("X-Note", NASTY[0])]);
@@ -367,7 +370,7 @@ mod sign_in {
 
     #[test]
     fn a_get_with_a_body_stays_a_get() {
-        let sent = SentRequest { method: "GET".into(), url: "https://x.test/search".into(), headers: vec![], body: Some(Arc::new(b"{}".to_vec())) };
+        let sent = SentRequest { method: "GET".into(), url: "https://x.test/search".into(), headers: vec![], body: Some(Arc::new(b"{}".to_vec())), ..SentRequest::default() };
         let text = snippet(SnippetLang::Curl, &sent);
         assert!(text.starts_with("curl -X GET "), "{text}");
         assert_eq!(parse_curl(&text).unwrap().method, HttpMethod::Get);

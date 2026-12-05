@@ -618,6 +618,10 @@ pub struct SentRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Arc<Vec<u8>>>,
+    /// Headers that carry credentials under a name of the user's choosing
+    /// (an API key's), dropped like `Authorization` on a redirect elsewhere.
+    #[serde(default)]
+    pub credential_headers: Vec<String>,
 }
 
 impl SentRequest {
@@ -753,6 +757,11 @@ pub struct RequestSettings {
     pub validate_tls: bool,
     /// Keep cookies from responses and send them back, like a browser (and Postman).
     pub cookie_jar: bool,
+    /// Files outside any collection that were chosen with a file button on
+    /// this computer, so may be uploaded. Kept per computer, never in a
+    /// collection: a collection can't grant itself access to your files.
+    #[serde(default)]
+    pub allowed_files: Vec<std::path::PathBuf>,
 }
 
 impl Default for RequestSettings {
@@ -763,6 +772,7 @@ impl Default for RequestSettings {
             max_redirects: 10,
             validate_tls: true,
             cookie_jar: true,
+            allowed_files: Vec::new(),
         }
     }
 }

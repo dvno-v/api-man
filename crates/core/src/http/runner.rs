@@ -156,7 +156,8 @@ pub async fn run_request(
         }
     }
 
-    let mut sent = match build_request(request, collection, &scopes.flatten(), &BuildOptions::random()) {
+    let options = BuildOptions { allowed_files: settings.allowed_files.clone(), ..BuildOptions::random() };
+    let mut sent = match build_request(request, collection, &scopes.flatten(), &options) {
         Ok(sent) => sent,
         Err(err) => {
             result.error = Some(err.0);

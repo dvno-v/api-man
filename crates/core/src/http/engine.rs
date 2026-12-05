@@ -128,6 +128,7 @@ impl Engine {
     pub async fn execute(&self, sent: &mut SentRequest, settings: &RequestSettings) -> Result<HttpResponse, RequestError> {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(settings.timeout_ms.max(1));
+        move_userinfo(sent);
         let client = if settings.validate_tls { &self.strict } else { &self.insecure };
 
         let use_jar = settings.cookie_jar && sent.header("cookie").is_none();
@@ -241,8 +242,10 @@ fn to_reqwest(client: &reqwest::Client, sent: &SentRequest, url: &Url) -> Result
     for (name, value) in &sent.headers {
         let header_name = HeaderName::from_bytes(name.trim().as_bytes())
             .map_err(|_| RequestError(format!("Invalid header name \u{201c}{name}\u{201d}")))?;
-        let header_value = HeaderValue::from_str(value)
-            .map_err(|_| RequestError(format!("Invalid value for header {name}")))?;
+        // Bytes, not str: a value like "Zoë" is sent as UTF-8, as curl and
+        // Postman do, rather than refused. Only line breaks are invalid.
+        let header_value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| RequestError(format!("Invalid value for header {name}: it can't contain line breaks")))?;
         has_encoding |= header_name == reqwest::header::ACCEPT_ENCODING;
         builder = builder.header(header_name, header_value);
     }
@@ -272,7 +275,7 @@ async fn read_body(mut response: reqwest::Response) -> Result<(Vec<u8>, bool), r
 /// A 303, or a 301/302 on POST, becomes a bodyless GET, matching browsers.
 fn rewrite_for_redirect(sent: &SentRequest, status: u16, location: &str) -> SentRequest {
     let drops_body = status == 303 || ((status == 301 || status == 302) && sent.method == "POST");
-    let mut next = SentRequest { method: sent.method.clone(), url: location.to_string(), headers: sent.headers.clone(), body: sent.body.clone() };
+    let mut next = SentRequest { url: location.to_string(), ..sent.clone() };
     if drops_body {
         next.method = "GET".into();
         next.body = None;
@@ -282,13 +285,45 @@ fn rewrite_for_redirect(sent: &SentRequest, status: u16, location: &str) -> Sent
     // Credentials go only to the origin they were meant for: a different
     // scheme (an https -> http downgrade included), host, or port drops them.
     // Cookies from the jar are added back per its own domain rules.
+    // So do headers the auth put a key in, and any whose name says it holds
+    // one (X-Api-Key, X-Auth-Token, X-Session-Id, ...).
     let same_origin = origin(&sent.url).is_some_and(|from| origin(location) == Some(from));
     if !same_origin {
-        for name in ["authorization", "proxy-authorization", "cookie"] {
-            next.remove_header(name);
+        for name in ["authorization", "proxy-authorization", "cookie"].iter().map(|n| n.to_string()).chain(sent.credential_headers.clone()) {
+            next.remove_header(&name);
         }
+        next.headers.retain(|(name, _)| !names_a_credential(name));
+        next.credential_headers.clear();
     }
     next
+}
+
+/// True for a header name that says it carries a credential.
+fn names_a_credential(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["auth", "token", "secret", "password", "passwd", "session", "api-key", "apikey", "api_key", "x-key", "signature", "credential"]
+        .iter()
+        .any(|word| name.contains(word))
+        || name.ends_with("-key")
+}
+
+/// A URL's `user:password@` moves into a Basic `Authorization` header (unless
+/// there is one), so it's sent once and shows in what was sent. Left in the
+/// URL, the client added a second, hidden Authorization header.
+fn move_userinfo(sent: &mut SentRequest) {
+    let Ok(mut url) = Url::parse(&sent.url) else { return };
+    if url.username().is_empty() && url.password().is_none() {
+        return;
+    }
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let pair = format!("{}:{}", decode(url.username()), decode(url.password().unwrap_or("")));
+    if sent.header("authorization").is_none() {
+        use base64::Engine as _;
+        sent.set_header("Authorization", &format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair)));
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    sent.url = url.to_string();
 }
 
 /// Scheme, host, and port (the scheme's default if none is written).
@@ -458,7 +493,7 @@ mod tests {
     use crate::http::testserver::TestServer;
 
     fn get(url: &str) -> SentRequest {
-        SentRequest { method: "GET".into(), url: url.into(), headers: vec![], body: None }
+        SentRequest { method: "GET".into(), url: url.into(), ..SentRequest::default() }
     }
 
     async fn run(sent: SentRequest, settings: &RequestSettings) -> Result<HttpResponse, RequestError> {
@@ -471,7 +506,50 @@ mod tests {
     }
 
     fn with_headers(url: &str, headers: &[(&str, &str)]) -> SentRequest {
-        SentRequest { method: "GET".into(), url: url.into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), body: None }
+        SentRequest { method: "GET".into(), url: url.into(), headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..SentRequest::default() }
+    }
+
+    #[test]
+    fn an_api_key_header_stays_with_its_origin() {
+        let mut sent = with_headers("https://a.test/x", &[("Api-Token", "k1"), ("X-Api-Key", "k2"), ("X-Auth-Token", "k3"), ("X-Session-Id", "k4"), ("Accept", "*/*"), ("X-Request-Id", "r")]);
+        sent.credential_headers = vec!["Api-Token".into()];
+        let elsewhere = rewrite_for_redirect(&sent, 302, "https://evil.test/");
+        let names: Vec<&str> = elsewhere.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Accept", "X-Request-Id"]);
+        assert!(elsewhere.credential_headers.is_empty());
+        let same = rewrite_for_redirect(&sent, 302, "https://a.test/y");
+        assert_eq!(same.headers.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_password_in_the_url_is_sent_once_and_shown() {
+        let server = TestServer::start();
+        let url = server.url("/echo").replace("http://", "http://al%40ice:p%3Ass@");
+        let mut sent = get(&url);
+        let r = Engine::new().execute(&mut sent, &RequestSettings::default()).await.unwrap();
+        let echo = json(&r);
+        let auths: Vec<_> = echo["all_headers"].as_array().unwrap().iter().filter(|h| h[0] == "authorization").collect();
+        assert_eq!(auths.len(), 1, "{echo}");
+        assert_eq!(auths[0][1], "Basic YWxAaWNlOnA6c3M=", "al@ice:p:ss");
+        assert_eq!(sent.header("authorization"), Some("Basic YWxAaWNlOnA6c3M="), "what was sent shows it");
+        assert!(!sent.url.contains('@'));
+
+        // A header of the request's own wins, still sent once.
+        let mut sent = with_headers(&url, &[("Authorization", "Bearer mine")]);
+        let r = Engine::new().execute(&mut sent, &RequestSettings::default()).await.unwrap();
+        let echo = json(&r);
+        let auths: Vec<_> = echo["all_headers"].as_array().unwrap().iter().filter(|h| h[0] == "authorization").collect();
+        assert_eq!(auths.len(), 1, "{echo}");
+        assert_eq!(auths[0][1], "Bearer mine");
+    }
+
+    #[tokio::test]
+    async fn a_header_value_outside_ascii_is_sent_as_utf8() {
+        let server = TestServer::start();
+        let r = run(with_headers(&server.url("/echo"), &[("X-Name", "Zoë 東京")]), &RequestSettings::default()).await.unwrap();
+        assert_eq!(json(&r)["headers"]["x-name"], "Zoë 東京");
+        let err = run(with_headers(&server.url("/echo"), &[("X-Name", "a\r\nX-Evil: 1")]), &RequestSettings::default()).await.unwrap_err();
+        assert!(err.0.contains("line breaks"), "{}", err.0);
     }
 
     #[test]
@@ -524,6 +602,7 @@ mod tests {
             url: server.url("/echo"),
             headers: vec![("X-Test".into(), "yes".into()), ("Content-Type".into(), "text/plain".into())],
             body: Some(Arc::new(b"hello".to_vec())),
+            ..SentRequest::default()
         };
         let r = run(sent, &RequestSettings::default()).await.unwrap();
         let echo = json(&r);
@@ -549,6 +628,7 @@ mod tests {
             url: server.url("/redirect-post"),
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: Some(Arc::new(b"{}".to_vec())),
+            ..SentRequest::default()
         };
         let echo = json(&run(sent, &RequestSettings::default()).await.unwrap());
         assert_eq!(echo["method"], "GET");

@@ -134,6 +134,9 @@ pub struct ResolveResult {
     pub text: String,
     /// Names that had no value in any scope.
     pub missing: Vec<String>,
+    /// Names left unfilled because filling them kept growing the text
+    /// (a variable that refers to itself, directly or not).
+    pub runaway: Vec<String>,
 }
 
 /// Replaces `{{name}}` tokens using `vars`.
@@ -146,7 +149,13 @@ pub fn resolve(input: &str, vars: &VarMap) -> ResolveResult {
 
 pub fn resolve_with_passes(input: &str, vars: &VarMap, max_passes: usize) -> ResolveResult {
     let mut missing: Vec<String> = Vec::new();
+    let mut runaway: Vec<String> = Vec::new();
     let mut text = input.to_string();
+    // Each pass can multiply the text: `a = {{a}}{{a}}` doubles it, and 20
+    // copies grow 100 bytes to gigabytes in five passes. Legitimate text
+    // never outgrows the input plus a few copies of every value.
+    let values: usize = vars.values().map(String::len).sum();
+    let limit = input.len().saturating_add(values.saturating_mul(4)).saturating_add(1 << 20);
 
     for _ in 0..max_passes {
         let found = tokens(&text);
@@ -158,12 +167,20 @@ pub fn resolve_with_passes(input: &str, vars: &VarMap, max_passes: usize) -> Res
         let mut last = 0;
         for token in found {
             out.push_str(&text[last..token.range.start]);
+            let rest = text.len() - token.range.end;
             if let Some(value) = dynamic_value(&token.name) {
                 out.push_str(&value);
                 changed = true;
             } else if let Some(value) = vars.get(&token.name) {
-                out.push_str(value);
-                changed = true;
+                if out.len() + value.len() + rest > limit {
+                    if !runaway.contains(&token.name) {
+                        runaway.push(token.name.clone());
+                    }
+                    out.push_str(&text[token.range.clone()]);
+                } else {
+                    out.push_str(value);
+                    changed = true;
+                }
             } else {
                 if !missing.contains(&token.name) {
                     missing.push(token.name.clone());
@@ -186,7 +203,8 @@ pub fn resolve_with_passes(input: &str, vars: &VarMap, max_passes: usize) -> Res
         }
     }
 
-    ResolveResult { text, missing }
+    missing.retain(|n| !runaway.contains(n));
+    ResolveResult { text, missing, runaway }
 }
 
 /// [`resolve`] without the `missing` report.

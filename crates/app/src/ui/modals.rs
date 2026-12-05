@@ -560,6 +560,22 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
                 clear = true;
             }
         });
+        auth::form_row(ui, "Uploads", |ui| {
+            let n = s.allowed_files.len();
+            let text = match n {
+                0 => "Only files inside the collection".to_string(),
+                1 => "Collection files, and 1 file you chose".to_string(),
+                n => format!("Collection files, and {n} files you chose"),
+            };
+            ui.label(RichText::new(text).size(12.5).color(p.text_dim))
+                .on_hover_text("A collection can only upload files inside its folder, or ones you chose with a file button on this computer.");
+            if n > 0 {
+                ui.add_space(10.0);
+                if widgets::button_sized(ui, None, "Forget them", Kind::Ghost, 26.0).clicked() {
+                    s.allowed_files.clear();
+                }
+            }
+        });
         ui.add_space(8.0);
         if let Some(path) = &app.state_path {
             ui.label(RichText::new(format!("Settings file: {}", path.display())).size(11.5).color(p.text_faint));
@@ -584,6 +600,7 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
 #[derive(Clone, PartialEq)]
 struct SnippetKey {
     lang: SnippetLang,
+    allowed: Vec<std::path::PathBuf>,
     draft: apiman_core::RequestNode,
     vars: apiman_core::VarMap,
     headers: Vec<KeyValue>,
@@ -601,10 +618,17 @@ fn snippet_cache_id() -> Id {
     Id::unique("snippet-cache")
 }
 
-pub(crate) fn snippet_code(ctx: &Context, ws: &Workspace, draft: &apiman_core::RequestNode, lang: SnippetLang) -> Result<String, String> {
+pub(crate) fn snippet_code(
+    ctx: &Context,
+    ws: &Workspace,
+    draft: &apiman_core::RequestNode,
+    lang: SnippetLang,
+    allowed: &[std::path::PathBuf],
+) -> Result<String, String> {
     let ancestors = ws.collection.ancestors(&draft.id);
     let key = SnippetKey {
         lang,
+        allowed: allowed.to_vec(),
         draft: draft.clone(),
         vars: ws.scopes().flatten(),
         headers: ws.collection.headers.clone(),
@@ -616,7 +640,7 @@ pub(crate) fn snippet_code(ctx: &Context, ws: &Workspace, draft: &apiman_core::R
     if let Some(code) = cached {
         return code;
     }
-    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()) };
+    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()), allowed_files: key.allowed.clone() };
     let code = build::build_request(draft, &ws.collection, &key.vars, &options).map(|sent| codegen::snippet(lang, &sent)).map_err(|e| e.0);
     ctx.data_mut(|d| d.insert_temp(id, Some(SnippetCache { key, code: code.clone() })));
     code
@@ -625,6 +649,7 @@ pub(crate) fn snippet_code(ctx: &Context, ws: &Workspace, draft: &apiman_core::R
 fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLang) -> Outcome {
     let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
     let Some(draft) = ws.drafts.get(request_id) else { return Outcome::Close };
+    let allowed = &app.app_state.settings.allowed_files;
     let mut copy = None;
     let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Variables are filled in from the active environment. Scripts are not run.", 720.0, |ui| {
         ui.horizontal(|ui| {
@@ -636,7 +661,7 @@ fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLan
             }
         });
         ui.add_space(10.0);
-        match snippet_code(ctx, ws, draft, *lang) {
+        match snippet_code(ctx, ws, draft, *lang, allowed) {
             Ok(code) => {
                 let mut view: &str = &code;
                 let highlight = if matches!(lang, SnippetLang::Fetch) { Lang::JavaScript } else { Lang::Plain };

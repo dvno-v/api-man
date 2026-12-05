@@ -562,6 +562,7 @@ fn perform_send(send: Option<SendHook<'_>>, spec: &str) -> String {
         url: spec.url,
         headers: spec.headers,
         body: spec.body.map(|b| Arc::new(b.into_bytes())),
+        credential_headers: Vec::new(),
     };
     match send(request) {
         Ok(response) => json!({ "ok": true, "response": response_json(&response) }).to_string(),

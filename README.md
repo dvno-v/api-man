@@ -110,7 +110,8 @@ unchanged.
 
 Import converts folders, requests, scripts, auth, bodies, and variables. Anything that can't be
 carried across is listed after the import rather than dropped silently. File-upload fields are the
-main case, since the files themselves aren't in the export.
+main case, since the files themselves aren't in the export: choose them again with the file
+button.
 
 Export writes a v2.1 collection Postman accepts. Two things are reshaped on the way out because
 v2.1 has nowhere to put them: collection-level headers are folded into each request, and
@@ -215,9 +216,15 @@ collection, so they can't end up in a commit.
   in committed files, so point those at a variable instead.
 - A collection can't reach outside its folder through links: a linked `environments` folder
   isn't read or written, and the tree and live reload don't follow links.
+- Uploads (file fields and binary bodies) come from inside the collection folder, or from a file
+  you chose with a file button on this computer. A collection you were sent can't name
+  `~/.ssh/id_rsa`, by path, variable, or link, and post it on Send. Settings lists and forgets
+  the files you chose.
 - Turning off TLS verification in Settings applies to the whole app and is flagged while off.
-- `Authorization`, `Proxy-Authorization`, and `Cookie` are dropped when a redirect leaves the
-  origin: another host, another port, or https to http. Jar cookies follow their own domain
+- `Authorization`, `Proxy-Authorization`, `Cookie`, the API-key header, and headers named like
+  a credential (`X-Api-Key`, `X-Auth-Token`, ...) are dropped when a redirect leaves the
+  origin: another host, another port, or https to http. A `user:password@` in the URL becomes a
+  visible Basic `Authorization` header. Jar cookies follow their own domain
   rules, and a response can't set a cookie for a public suffix such as `com` or `co.uk`.
 
 ## Troubleshooting

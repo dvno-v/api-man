@@ -45,6 +45,23 @@ pub fn bulk_toggle(ui: &mut Ui, id: Id) {
     }
 }
 
+fn picked_files_id() -> Id {
+    Id::unique("picked-upload-files")
+}
+
+/// Records a file chosen with a file button, which allows it to be
+/// uploaded from this computer (see [`take_picked_files`]).
+pub fn note_picked_file(ctx: &egui::Context, path: &std::path::Path) {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<std::path::PathBuf>>(picked_files_id()).push(real));
+    }
+}
+
+/// The files chosen since last asked, for the app to remember.
+pub fn take_picked_files(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<std::path::PathBuf>>(picked_files_id())).unwrap_or_default()
+}
+
 /// Shows the table (or bulk text). Returns true when `rows` changed.
 pub fn editor(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: KvOptions<'_>) -> bool {
     if is_bulk(ui, opts.id) { bulk(ui, rows, &opts) } else { table(ui, rows, &opts) }
@@ -325,6 +342,7 @@ fn file_cell(ui: &mut Ui, rect: Rect, row: &mut KeyValue, opts: &KvOptions<'_>, 
                 dialog = dialog.set_directory(root);
             }
             if let Some(path) = dialog.pick_file() {
+                note_picked_file(ui.ctx(), &path);
                 // Paths inside the collection are stored relative, so the file travels with it.
                 let stored = opts.root.and_then(|root| path.strip_prefix(root).ok()).map(|rel| rel.to_string_lossy().into_owned());
                 row.value = stored.unwrap_or_else(|| path.to_string_lossy().into_owned());

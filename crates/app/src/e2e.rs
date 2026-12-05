@@ -498,7 +498,7 @@ fn the_cached_snippet_follows_the_request_and_variables() {
     let ctx = app.ctx.clone();
     let code = |app: &App, lang| {
         let ws = app.ws.as_ref().unwrap();
-        crate::ui::modals::snippet_code(&ctx, ws, &ws.drafts[&id], lang).unwrap()
+        crate::ui::modals::snippet_code(&ctx, ws, &ws.drafts[&id], lang, &[]).unwrap()
     };
     app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/a".into();
     assert!(code(&app, SnippetLang::Curl).contains("http://one.test/a"));

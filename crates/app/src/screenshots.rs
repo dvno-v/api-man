@@ -104,6 +104,7 @@ fn exec(id: &str, name: &str, method: &str, status: u16, tests: Vec<TestResult>)
             url: "https://petstore.example.com/v2/pets?status=available&limit=20".into(),
             headers: vec![("accept".into(), "application/json".into()), ("authorization".into(), "Bearer s3cr3t-token".into()), ("user-agent".into(), "api-man/0.2.0".into())],
             body: None,
+            ..SentRequest::default()
         }),
         response: Some(response),
         tests,
