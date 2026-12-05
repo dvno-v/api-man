@@ -263,29 +263,56 @@ fn status_line(ui: &mut Ui, result: &ExecResult, response: &HttpResponse, p: &Pa
     });
 }
 
-/// The URI an image response is shown under. Its bytes are handed to egui
-/// once, not copied every frame; the old response's image is forgotten.
+/// Most pixels an image may have to be shown. Decoding takes 4 bytes a
+/// pixel, and a 25 MB PNG can claim billions.
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
+/// Whether an image of this size can be shown, or why not. A side past the
+/// GPU's texture limit (often 8192) crashed the app.
+pub(crate) fn image_fits(size: Option<(u32, u32)>, max_side: usize) -> Result<(), String> {
+    let Some((w, h)) = size else {
+        return Err("api-man can't read this image's format to show it".into());
+    };
+    if w as usize > max_side || h as usize > max_side {
+        return Err(format!("{w} × {h} px is larger than this screen's graphics can show ({max_side} px a side)"));
+    }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return Err(format!("{w} × {h} px is too many pixels to show"));
+    }
+    Ok(())
+}
+
+/// The URI an image response is shown under, or why it isn't shown. Its
+/// bytes are handed to egui once, not copied every frame; the old
+/// response's image is forgotten. The size is read from the header first.
 fn image_uri(
     ctx: &egui::Context,
     images: &mut std::collections::HashMap<String, ImageCache>,
     id: &str,
     response: &HttpResponse,
     content_type: &str,
-) -> String {
+) -> Result<String, String> {
     if let Some(image) = images.get(id).filter(|i| i.is_of(&response.body)) {
-        return image.uri.clone();
+        return image.shown.clone();
     }
-    if let Some(old) = images.remove(id) {
-        ctx.forget_image(&old.uri);
+    if let Some(ImageCache { shown: Ok(uri), .. }) = images.remove(id) {
+        ctx.forget_image(&uri);
     }
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The extension tells the loaders the format.
-    let mime = content_type.split(';').next().unwrap_or("").trim();
-    let uri = format!("bytes://response-{n}-{}", mime.replace('/', "."));
-    ctx.include_bytes(uri.clone(), response.body.to_vec());
-    images.insert(id.to_string(), ImageCache { body: Arc::downgrade(&response.body), uri: uri.clone() });
-    uri
+    let size = image::ImageReader::new(std::io::Cursor::new(response.body.as_slice()))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok());
+    let shown = image_fits(size, ctx.input(|i| i.max_texture_side)).map(|()| {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The extension tells the loaders the format.
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        let uri = format!("bytes://response-{n}-{}", mime.replace('/', "."));
+        ctx.include_bytes(uri.clone(), response.body.to_vec());
+        uri
+    });
+    images.insert(id.to_string(), ImageCache { body: Arc::downgrade(&response.body), shown: shown.clone() });
+    shown
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,18 +333,28 @@ fn body(
     }
     let content_type = response.content_type().unwrap_or("").to_string();
     if !response.is_text {
+        let mut not_shown = None;
         if content_type.starts_with("image/") && !content_type.contains("svg") {
-            let uri = image_uri(ui.ctx(), images, id, response, &content_type);
-            egui::ScrollArea::both().id_salt("img").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::Image::new(uri).max_width(ui.available_width()).corner_radius(6));
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("{content_type} · {}", widgets::format_size(response.body.len()))).size(12.0).color(p.text_faint));
-            });
-            return;
+            match image_uri(ui.ctx(), images, id, response, &content_type) {
+                Ok(uri) => {
+                    egui::ScrollArea::both().id_salt("img").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(egui::Image::new(uri).max_width(ui.available_width()).corner_radius(6));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("{content_type} · {}", widgets::format_size(response.body.len()))).size(12.0).color(p.text_faint));
+                    });
+                    return;
+                }
+                Err(why) => not_shown = Some(why),
+            }
         }
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            widgets::empty_state(ui, icon::FILE_ARCHIVE, "Binary response", &format!("{} · {}", if content_type.is_empty() { "unknown type" } else { &content_type }, widgets::format_size(response.body.len())));
+            let title = if not_shown.is_some() { "Image not shown" } else { "Binary response" };
+            let mut detail = format!("{} · {}", if content_type.is_empty() { "unknown type" } else { &content_type }, widgets::format_size(response.body.len()));
+            if let Some(why) = &not_shown {
+                detail = format!("{why}. {detail}");
+            }
+            widgets::empty_state(ui, icon::FILE_ARCHIVE, title, &detail);
             ui.add_space(10.0);
             ui.allocate_ui_with_layout(vec2(140.0, 30.0), Layout::top_down(Align::Center), |ui| {
                 if widgets::button(ui, Some(icon::DOWNLOAD_SIMPLE), "Save to file", Kind::Ghost).clicked() {
@@ -460,4 +497,32 @@ fn sent_view(ui: &mut Ui, id: &str, result: &ExecResult, actions: &mut Vec<Actio
             actions.push(Action::Copy(apiman_core::codegen::snippet(apiman_core::codegen::SnippetLang::Curl, sent)));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(w: u32, h: u32) -> HttpResponse {
+        let mut bytes = Vec::new();
+        image::RgbaImage::new(w, h).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        HttpResponse { body: Arc::new(bytes), ..HttpResponse::default() }
+    }
+
+    /// A side past the GPU's texture limit crashed the app; the size is
+    /// read from the header, and only images that fit go to egui.
+    #[test]
+    fn only_images_that_fit_are_handed_to_egui() {
+        let ctx = egui::Context::default();
+        let max = ctx.input(|i| i.max_texture_side);
+        let mut images = std::collections::HashMap::new();
+        let small = png(10, 10);
+        assert!(image_uri(&ctx, &mut images, "a", &small, "image/png").is_ok());
+        let wide = png(max as u32 + 1, 1);
+        let err = image_uri(&ctx, &mut images, "a", &wide, "image/png").unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        assert!(image_uri(&ctx, &mut images, "b", &HttpResponse { body: Arc::new(b"\x89PNG garbage".to_vec()), ..HttpResponse::default() }, "image/png").is_err());
+        assert_eq!(image_fits(Some((8000, 8000)), 16384), Err("8000 × 8000 px is too many pixels to show".into()));
+        assert_eq!(image_fits(Some((6000, 6000)), 8192), Ok(()));
+    }
 }

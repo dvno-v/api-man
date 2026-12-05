@@ -82,7 +82,8 @@ unchanged.
   body), `pm.sendRequest`,
   `pm.execution.setNextRequest` / `skipRequest`, and a CryptoJS subset for request signing.
   The Scripts tab has insertable snippets for common tasks. Variables set by scripts live for the
-  session only, so a token from a login response never lands in a committed file; a variable a
+  session only, so a token from a login response never lands in a committed file. Each
+  environment keeps its own, so switching from Staging to Production doesn't carry a token over; a variable a
   script unsets stays unset for the session, until set again or brought back in *Session
   variables*. `setTimeout` and `setInterval` wait in real time, and cancelling a send stops its
   scripts and any `pm.sendRequest` calls they were making.
@@ -235,8 +236,11 @@ collection, so they can't end up in a commit.
 
 **Large responses**: a minified page is often one enormous line, and soft-wrapping or
 highlighting that is what stalls a viewer. Above 300 KB, or when a line runs past 5,000
-characters, the body is shown as plain unwrapped text and the viewer says why. Bodies past 5 MB
-are cut off on screen; scripts and assertions still see the full response, up to 25 MB.
+characters, the body is shown as plain unwrapped text and the viewer says why; lines past 5,000
+characters are broken up to be shown (Save keeps them whole). Bodies past 5 MB are cut off on
+screen, and JSON isn't formatted if indenting would pass that; scripts and assertions still see
+the full response, up to 25 MB. Images larger than the graphics card's texture limit, or 40
+megapixels, aren't shown; Save keeps them.
 
 **The tree doesn't update on `git pull`**: recursive file watching is unavailable on some
 filesystems. Use *Reload from disk* in the collection menu or the sidebar's `…` menu.

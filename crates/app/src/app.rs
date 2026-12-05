@@ -203,13 +203,21 @@ pub struct BodyViewCache {
 /// forgotten, so each response gets its own URI, forgotten once replaced.
 pub struct ImageCache {
     pub body: std::sync::Weak<Vec<u8>>,
-    pub uri: String,
+    /// The URI egui shows it under, or why it isn't shown.
+    pub shown: Result<String, String>,
 }
 
 impl ImageCache {
     pub fn is_of(&self, body: &std::sync::Arc<Vec<u8>>) -> bool {
         std::ptr::eq(self.body.as_ptr(), std::sync::Arc::as_ptr(body))
     }
+}
+
+/// Variables scripts set or unset under one environment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub runtime: VarMap,
+    pub hidden: std::collections::BTreeSet<String>,
 }
 
 pub struct Workspace {
@@ -228,6 +236,10 @@ pub struct Workspace {
     /// Names scripts unset this session, hidden from every scope until set
     /// again or cleared in the Session variables dialog.
     pub hidden: std::collections::BTreeSet<String>,
+    /// The session variables of the environments not active, by name ("":
+    /// none). Each environment keeps its own: a token from logging in to
+    /// Staging must not be sent to Production after a switch.
+    pub other_sessions: HashMap<String, Session>,
     pub tabs: Vec<String>,
     pub active: Option<String>,
     pub drafts: HashMap<String, RequestNode>,
@@ -264,6 +276,22 @@ impl Workspace {
     /// Moves everything kept under a request's id to its new id after its
     /// file was renamed or moved: the tab, the drafts, the response, a send
     /// in flight, and the runner's rows.
+    /// Makes `name` the active environment, putting the current session
+    /// variables away with the old one and bringing back the new one's.
+    pub fn switch_env(&mut self, name: &str) {
+        if self.active_env == name {
+            return;
+        }
+        let old = std::mem::replace(&mut self.active_env, name.to_string());
+        let current = Session { runtime: std::mem::take(&mut self.runtime), hidden: std::mem::take(&mut self.hidden) };
+        if !current.runtime.is_empty() || !current.hidden.is_empty() {
+            self.other_sessions.insert(old, current);
+        }
+        let next = self.other_sessions.remove(name).unwrap_or_default();
+        self.runtime = next.runtime;
+        self.hidden = next.hidden;
+    }
+
     pub fn rekey(&mut self, old: &str, new: &str) {
         if old == new {
             return;
@@ -427,9 +455,10 @@ pub enum ModalKind {
 /// Results coming back from background work.
 pub enum Msg {
     TreeChanged(PathBuf),
-    Sent { root: PathBuf, token: u64, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
+    /// `env`: the environment it was sent under, whose session its scripts' changes go to.
+    Sent { root: PathBuf, env: String, token: u64, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
     Run { root: PathBuf, event: RunEvent },
-    RunDone { root: PathBuf, summary: RunSummary, changes: Vec<(String, Option<String>)> },
+    RunDone { root: PathBuf, env: String, summary: RunSummary, changes: Vec<(String, Option<String>)> },
 }
 
 /// How long a failed autosave waits before trying again.
@@ -479,16 +508,6 @@ pub struct App {
 /// A run row as the runner shows it: no request or response body. A run
 /// can make 10,000 requests; the latest full response of each is kept in
 /// `results`, and opens in its tab.
-fn without_bodies(mut result: ExecResult) -> ExecResult {
-    if let Some(response) = result.response.as_mut() {
-        response.body = Default::default();
-    }
-    if let Some(sent) = result.sent.as_mut() {
-        sent.body = None;
-    }
-    result
-}
-
 /// What a send did to the session: sets, and unsets (`None`). Applied to the
 /// workspace afterwards, since other sends may have changed it meanwhile.
 fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(String, Option<String>)> {
@@ -507,13 +526,28 @@ fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(Stri
     changes
 }
 
-fn apply_changes(ws: &mut Workspace, changes: Vec<(String, Option<String>)>) {
-    let mut scopes = VariableScopes { runtime: std::mem::take(&mut ws.runtime), hidden: std::mem::take(&mut ws.hidden), ..VariableScopes::default() };
+/// Folds a send's variable changes into the session of `env`, the
+/// environment it was sent under, active or not.
+fn apply_changes(ws: &mut Workspace, env: &str, changes: Vec<(String, Option<String>)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let session = if ws.active_env == env {
+        Session { runtime: std::mem::take(&mut ws.runtime), hidden: std::mem::take(&mut ws.hidden) }
+    } else {
+        ws.other_sessions.remove(env).unwrap_or_default()
+    };
+    let mut scopes = VariableScopes { runtime: session.runtime, hidden: session.hidden, ..VariableScopes::default() };
     for (name, value) in changes {
         scopes.apply_change(&name, value.as_deref());
     }
-    ws.runtime = scopes.runtime;
-    ws.hidden = scopes.hidden;
+    let session = Session { runtime: scopes.runtime, hidden: scopes.hidden };
+    if ws.active_env == env {
+        ws.runtime = session.runtime;
+        ws.hidden = session.hidden;
+    } else {
+        ws.other_sessions.insert(env.to_string(), session);
+    }
 }
 
 impl App {
@@ -585,8 +619,8 @@ impl App {
         let results = &ws.results;
         ws.ui.images.retain(|id, image| {
             let current = results.get(id).and_then(|r| r.response.as_ref()).is_some_and(|r| image.is_of(&r.body));
-            if !current {
-                ctx.forget_image(&image.uri);
+            if !current && let Ok(uri) = &image.shown {
+                ctx.forget_image(uri);
             }
             current
         });
@@ -600,14 +634,14 @@ impl App {
                         self.refresh();
                     }
                 }
-                Msg::Sent { root, token, result, changes } => {
+                Msg::Sent { root, env, token, result, changes } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
                     // Whichever request this send belongs to now. None: it was
                     // cancelled, and what it did no longer counts.
                     let Some(id) = ws.sending.iter().find(|(_, s)| s.token == token).map(|(id, _)| id.clone()) else { continue };
                     ws.sending.remove(&id);
                     ws.ui.send_started.remove(&id);
-                    apply_changes(ws, changes);
+                    apply_changes(ws, &env, changes);
                     let mut result = *result;
                     result.request_id = id.clone();
                     ws.results.insert(id, result);
@@ -622,13 +656,13 @@ impl App {
                             let id = run.renamed.get(&result.request_id).cloned().unwrap_or_else(|| result.request_id.clone());
                             result.request_id = id.clone();
                             ws.results.insert(id, result.clone());
-                            run.rows.push(RunRow { iteration, result: without_bodies(result) });
+                            run.rows.push(RunRow { iteration, result: result.without_bodies() });
                         }
                     }
                 }
-                Msg::RunDone { root, summary, changes } => {
+                Msg::RunDone { root, env, summary, changes } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
-                    apply_changes(ws, changes);
+                    apply_changes(ws, &env, changes);
                     if let Some(run) = ws.run.as_mut() {
                         run.current = None;
                         run.finished = Some(Instant::now());
@@ -786,6 +820,7 @@ impl App {
             active_env,
             runtime: VarMap::new(),
             hidden: Default::default(),
+            other_sessions: HashMap::new(),
             tabs: Vec::new(),
             active: None,
             drafts: HashMap::new(),
@@ -816,8 +851,8 @@ impl App {
     /// Lets go of the open collection, stopping its sends and its run.
     fn drop_workspace(&mut self) {
         if let Some(old) = self.ws.take() {
-            for image in old.ui.images.values() {
-                self.ctx.forget_image(&image.uri);
+            for uri in old.ui.images.values().filter_map(|image| image.shown.as_ref().ok()) {
+                self.ctx.forget_image(uri);
             }
             for sending in old.sending.values() {
                 sending.handle.abort();
@@ -908,6 +943,18 @@ impl App {
                 saved.insert(id.clone(), ws.saved[id].clone());
             }
         }
+        // A deleted request's result and in-flight send go with it: a new
+        // request at the same path inherited them.
+        let exists = |id: &String| on_disk.contains_key(id) || drafts.contains_key(id);
+        ws.results.retain(|id, _| exists(id));
+        ws.sending.retain(|id, sending| {
+            if !exists(id) {
+                sending.handle.abort();
+            }
+            exists(id)
+        });
+        ws.ui.send_started.retain(|id, _| exists(id));
+        ws.ui.body_views.retain(|id, _| exists(id));
         ws.tabs.retain(|id| id == RUNNER_TAB || drafts.contains_key(id));
         if ws.active.as_ref().is_some_and(|a| !ws.tabs.contains(a)) {
             ws.active = ws.tabs.last().cloned();
@@ -915,7 +962,7 @@ impl App {
         ws.drafts = drafts;
         ws.saved = saved;
         if !environments.iter().any(|e| e.name == ws.active_env) && !ws.active_env.is_empty() {
-            ws.active_env = environments.first().map(|e| e.name.clone()).unwrap_or_default();
+            ws.switch_env(&environments.first().map(|e| e.name.clone()).unwrap_or_default());
         }
         ws.collection = collection;
         ws.environments = environments;
@@ -1272,7 +1319,7 @@ impl App {
             Action::SetEnv(name) => {
                 let Some(root) = self.ws_root() else { return };
                 if let Some(ws) = self.ws.as_mut() {
-                    ws.active_env = name.clone();
+                    ws.switch_env(&name);
                 }
                 self.app_state.set_env(&root, &name);
                 self.persist_state();
@@ -1320,6 +1367,14 @@ impl App {
                     match store::rename_environment(&root, &env, &name) {
                         Ok(_) => {
                             let was_active = self.ws.as_ref().is_some_and(|ws| ws.active_env == env.name);
+                            // Its session variables keep to it under the new name.
+                            if let Some(ws) = self.ws.as_mut() {
+                                if was_active {
+                                    ws.active_env = name.clone();
+                                } else if let Some(session) = ws.other_sessions.remove(&env.name) {
+                                    ws.other_sessions.insert(name.clone(), session);
+                                }
+                            }
                             self.refresh();
                             if was_active {
                                 self.act(Action::SetEnv(name.clone()));
@@ -1532,13 +1587,14 @@ impl App {
         let collection = ws.collection.clone();
         let mut scopes = ws.scopes();
         let root = ws.root().to_path_buf();
+        let env = ws.active_env.clone();
 
         let handle = self.rt.spawn(async move {
             let before = scopes.clone();
             let info = ScriptInfo { request_name: request.name.clone(), request_id: request.id.clone(), iteration: 0, iteration_count: 1 };
             let outcome = runner::run_request(&engine, &request, &collection, &mut scopes, &settings, info).await;
             let changes = runtime_changes(&before, &scopes);
-            let _ = tx.send(Msg::Sent { root, token, result: Box::new(outcome.result), changes });
+            let _ = tx.send(Msg::Sent { root, env, token, result: Box::new(outcome.result), changes });
             ctx.request_repaint();
         });
         ws.sending.insert(id.to_string(), Sending { token, handle: handle.abort_handle() });
@@ -1570,6 +1626,7 @@ impl App {
         let collection = ws.collection.clone();
         let mut scopes = ws.scopes();
         let root = ws.root().to_path_buf();
+        let env = ws.active_env.clone();
         let per_iteration = requests.len();
         let run_options = options.clone();
 
@@ -1584,7 +1641,7 @@ impl App {
             })
             .await;
             let changes = runtime_changes(&before, &scopes);
-            let _ = tx.send(Msg::RunDone { root, summary, changes });
+            let _ = tx.send(Msg::RunDone { root, env, summary, changes });
             ctx.request_repaint();
         });
 

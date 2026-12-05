@@ -476,7 +476,7 @@ fn a_replaced_image_response_is_forgotten() {
     {
         let ws = app.ws.as_mut().unwrap();
         ws.results.insert(id.clone(), result(&body));
-        ws.ui.images.insert(id.clone(), crate::app::ImageCache { body: Arc::downgrade(&body), uri: uri.into() });
+        ws.ui.images.insert(id.clone(), crate::app::ImageCache { body: Arc::downgrade(&body), shown: Ok(uri.into()) });
     }
     app.drain_messages();
     assert!(app.ws.as_ref().unwrap().ui.images.contains_key(&id), "still shown");
@@ -526,4 +526,126 @@ fn editing_one_environment_leaves_the_other_files_alone() {
     app.flush_debounced();
     assert!(std::fs::read_to_string(root.join("environments/local.yaml")).unwrap().contains("added"));
     assert_eq!(std::fs::read_to_string(root.join("environments/staging.yaml")).unwrap(), hand, "untouched");
+}
+
+/// Enter on a focused button clicks it, and Enter is also the dialog's
+/// shortcut for confirming: Enter on a focused Cancel ran the Delete.
+#[test]
+fn enter_on_a_focused_cancel_cancels() {
+    use crate::app::Modal;
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone(), Prefs::default(), None);
+    let frame = |app: &mut App, key: Option<egui::Key>| -> Vec<String> {
+        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+        }
+        let mut output = ctx.run_ui(input, |ui| crate::ui::modals::show(app, ui.ctx()));
+        output.textures_delta.clear();
+        output
+            .platform_output
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::output::OutputEvent::FocusGained(info) => info.label.clone(),
+                _ => None,
+            })
+            .collect()
+    };
+    let confirm = || Modal::Confirm {
+        title: "Delete?".into(),
+        message: "Gone for good.".into(),
+        confirm: "Delete".into(),
+        danger: true,
+        then: Box::new(Action::Delete("/nowhere".into())),
+    };
+
+    // With nothing focused, Enter confirms.
+    app.modal = Some(confirm());
+    frame(&mut app, None);
+    frame(&mut app, Some(egui::Key::Enter));
+    assert!(app.modal.is_none() && matches!(app.actions.as_slice(), [Action::Delete(_)]), "Enter confirms");
+
+    // Tab to Cancel, then Enter.
+    app.actions.clear();
+    app.modal = Some(confirm());
+    frame(&mut app, None);
+    let mut on_cancel = false;
+    for _ in 0..6 {
+        if frame(&mut app, Some(egui::Key::Tab)).iter().any(|label| label == "Cancel") {
+            on_cancel = true;
+            break;
+        }
+    }
+    assert!(on_cancel, "Tab reaches Cancel");
+    frame(&mut app, Some(egui::Key::Enter));
+    assert!(app.modal.is_none(), "closed");
+    assert!(app.actions.is_empty(), "and nothing was deleted: {:?}", app.actions.len());
+}
+
+/// A token from logging in to one environment must not be sent to another
+/// after a switch, even when the login finishes after it.
+#[test]
+fn each_environment_keeps_its_own_session_variables() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("t");
+    let mut app = setup(&root, &base);
+    let prod = Environment { name: "Prod".into(), file_path: store::new_environment_path(&root, "Prod"), values: vec![KeyValue::new("base_url", &base), KeyValue::new("which", "Prod")], local: false };
+    store::save_environment(&prod).unwrap();
+    app.refresh();
+    app.apply(Action::CreateRequest(root.clone(), "Login".into()));
+    let login = find(&app, "Login").id;
+    {
+        let draft = app.ws.as_mut().unwrap().drafts.get_mut(&login).unwrap();
+        draft.url = "{{base_url}}/slow".into();
+        draft.scripts.post = "pm.variables.set('token', (pm.environment.get('which') || 'Local') + '-' + pm.response.json().token)".into();
+    }
+
+    // Logged in under Local; switching away puts the token away with it.
+    app.apply(Action::Send(login.clone()));
+    wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    let token = |app: &App| app.ws.as_ref().unwrap().runtime.get("token").cloned();
+    assert_eq!(token(&app).as_deref(), Some("Local-abc123"));
+    app.apply(Action::SetEnv("Prod".into()));
+    assert_eq!(token(&app), None, "Prod doesn't see Local's token");
+    app.apply(Action::SetEnv("Local".into()));
+    assert_eq!(token(&app).as_deref(), Some("Local-abc123"), "Local's comes back");
+
+    // A login under Prod that finishes after switching back to Local
+    // lands in Prod's session, not Local's.
+    app.apply(Action::SetEnv("Prod".into()));
+    app.apply(Action::Send(login.clone()));
+    app.apply(Action::SetEnv("Local".into()));
+    wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    assert_eq!(token(&app).as_deref(), Some("Local-abc123"), "Local's session untouched");
+    app.apply(Action::SetEnv("Prod".into()));
+    assert_eq!(token(&app).as_deref(), Some("Prod-abc123"));
+}
+
+#[test]
+fn a_deleted_requests_send_doesnt_reach_a_new_one_at_its_path() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("t");
+    let mut app = setup(&root, &base);
+    app.apply(Action::CreateRequest(root.clone(), "Slow".into()));
+    let slow = find(&app, "Slow");
+    app.ws.as_mut().unwrap().drafts.get_mut(&slow.id).unwrap().url = "{{base_url}}/slow".into();
+    app.apply(Action::Send(slow.id.clone()));
+    app.apply(Action::Delete(slow.file_path.clone()));
+    app.apply_actions();
+    app.apply(Action::CreateRequest(root.clone(), "Slow".into()));
+    app.apply_actions();
+    assert_eq!(find(&app, "Slow").id, slow.id, "the same path");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(800) {
+        std::thread::sleep(Duration::from_millis(20));
+        app.drain_messages();
+    }
+    let ws = app.ws.as_ref().unwrap();
+    assert!(!ws.sending.contains_key(&slow.id));
+    assert!(!ws.results.contains_key(&slow.id), "the new request has no response yet");
 }

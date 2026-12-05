@@ -242,7 +242,10 @@ fn tokenize_xml(text: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 push(&mut out, i - 1..i, Tok::Punct);
             }
         } else if bytes[i] == b'&' {
-            let end = text[i..].find(';').filter(|&n| n < 12).map_or(i + 1, |n| i + n + 1);
+            // An entity is short: look no further than it could reach.
+            // Searching the rest of the text for `;` was quadratic in `&`s.
+            let reach = &bytes[i..(i + 12).min(bytes.len())];
+            let end = reach.iter().position(|&b| b == b';').map_or(i + 1, |n| i + n + 1);
             i = end;
             push(&mut out, start..i, Tok::Num);
         } else {
@@ -416,6 +419,18 @@ pub fn show(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ampersands_without_semicolons_tokenize_in_linear_time() {
+        let text = "&".repeat(300_000);
+        let started = std::time::Instant::now();
+        let toks = tokenize(&text, Lang::Xml);
+        assert_eq!(toks.iter().map(|(r, _)| r.len()).sum::<usize>(), text.len());
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "{:?}", started.elapsed());
+        let entity = tokenize("a &amp; b &#x1F600; c & d", Lang::Xml);
+        let spans: Vec<&str> = entity.iter().filter(|(_, t)| *t == Tok::Num).map(|(r, _)| &"a &amp; b &#x1F600; c & d"[r.clone()]).collect();
+        assert_eq!(spans, ["&amp;", "&#x1F600;", "&"]);
+    }
 
     fn kinds(text: &str, lang: Lang) -> Vec<(&str, Tok)> {
         tokenize(text, lang).into_iter().map(|(r, t)| (&text[r], t)).filter(|(s, _)| !s.trim().is_empty()).collect()

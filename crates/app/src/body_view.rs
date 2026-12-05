@@ -38,8 +38,64 @@ fn floor_char_boundary(text: &str, at: usize) -> usize {
     at
 }
 
+/// Pretty-prints `value`, or `None` once that passes `limit` bytes.
+/// Indentation grows with depth, so 2 MB of deeply nested JSON became
+/// 257 MB, past every other limit here.
+fn pretty_within(value: &serde_json::Value, limit: usize) -> Option<String> {
+    struct Capped {
+        out: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Capped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.out.len() + buf.len() > self.limit {
+                return Err(std::io::Error::other("too large"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut capped = Capped { out: Vec::new(), limit };
+    serde_json::to_writer_pretty(&mut capped, value).ok()?;
+    String::from_utf8(capped.out).ok()
+}
+
+/// Breaks lines longer than [`MAX_LINE_LENGTH`] for display. A row of text
+/// is drawn whole, however little of it is on screen, so one 3.5 MB line
+/// made a mesh past the GPU's buffer limit and crashed the app.
+fn break_long_lines(mut view: BodyView) -> BodyView {
+    if longest_line(&view.text) <= MAX_LINE_LENGTH {
+        return view;
+    }
+    let mut out = String::with_capacity(view.text.len() + view.text.len() / MAX_LINE_LENGTH + 1);
+    for (i, line) in view.text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut rest = line;
+        while rest.len() > MAX_LINE_LENGTH {
+            let at = floor_char_boundary(rest, MAX_LINE_LENGTH).max(rest.chars().next().map_or(1, char::len_utf8));
+            out.push_str(&rest[..at]);
+            out.push('\n');
+            rest = &rest[at..];
+        }
+        out.push_str(rest);
+    }
+    view.text = out;
+    let note = format!("Lines over {} characters are broken up to be shown; Save keeps them whole.", MAX_LINE_LENGTH);
+    view.notice = join(view.notice, Some(note));
+    view
+}
+
 /// Decides how to display `body` of the given content type.
 pub fn view_body(body: &str, content_type: Option<&str>, raw: bool) -> BodyView {
+    break_long_lines(choose_view(body, content_type, raw))
+}
+
+fn choose_view(body: &str, content_type: Option<&str>, raw: bool) -> BodyView {
     let ct = content_type.unwrap_or("").to_ascii_lowercase();
     let bytes = body.len();
     let too_big = bytes > MAX_RENDER_BYTES;
@@ -70,7 +126,9 @@ pub fn view_body(body: &str, content_type: Option<&str>, raw: bool) -> BodyView 
             return plain(big_notice);
         }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-            let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string());
+            let Some(pretty) = pretty_within(&value, MAX_RENDER_BYTES) else {
+                return plain(join(big_notice, Some(format!("Not formatted: indented, it would pass {}.", format_size(MAX_RENDER_BYTES)))));
+            };
             // Indenting usually turns one long line into many short ones,
             // so decide again on the formatted text.
             let pretty_wraps = longest_line(&pretty) <= MAX_LINE_LENGTH;
@@ -139,7 +197,7 @@ mod tests {
         assert!(!v.wrap);
         assert_eq!(v.lang, Lang::Plain);
         assert!(v.notice.unwrap().contains("Long lines"));
-        assert_eq!(v.text.len(), html.len());
+        assert_eq!(v.text.replace('\n', ""), html);
     }
 
     #[test]
@@ -152,7 +210,8 @@ mod tests {
     fn truncates_past_the_render_limit_on_a_char_boundary() {
         let huge = "é".repeat(3_000_000);
         let v = view_body(&huge, Some("text/plain"), false);
-        assert!(v.text.len() <= MAX_RENDER_BYTES);
+        assert!(v.text.replace('\n', "").len() <= MAX_RENDER_BYTES);
+        assert!(v.text.lines().all(|l| l.chars().all(|c| c == 'é')), "broken between characters, not inside one");
         assert!(v.notice.unwrap().starts_with("Showing the first"));
     }
 
@@ -160,8 +219,38 @@ mod tests {
     fn does_not_pretty_print_enormous_json() {
         let big = format!("[{}0]", "1,".repeat(1_100_000));
         let v = view_body(&big, Some("application/json"), false);
-        assert_eq!(v.text, big);
+        assert_eq!(v.text.replace('\n', ""), big);
         assert_eq!(v.lang, Lang::Plain);
+    }
+
+    /// One row is drawn whole: a 3.5 MB line made a mesh past the GPU's
+    /// buffer limit and crashed the app.
+    #[test]
+    fn no_line_shown_is_longer_than_the_limit() {
+        let minified = format!("[{}]", "{\"k\":\"vvvvvvvvvv\"},".repeat(250_000) + "0");
+        assert!(minified.len() > 4_000_000);
+        for (ct, raw) in [("application/json", false), ("application/json", true), ("text/plain", false), ("text/html", false)] {
+            let v = view_body(&minified, Some(ct), raw);
+            assert!(longest_line(&v.text) <= MAX_LINE_LENGTH, "{ct} raw={raw}");
+            assert!(v.notice.as_deref().unwrap_or_default().contains("broken up"), "{ct}: {:?}", v.notice);
+        }
+        let ok = view_body("{\"a\": 1}", Some("application/json"), false);
+        assert!(!ok.notice.unwrap_or_default().contains("broken up"));
+    }
+
+    /// Indentation grows with depth: 2 MB of nested arrays pretty-printed
+    /// to about 257 MB.
+    #[test]
+    fn formatting_cannot_outgrow_the_display_limit() {
+        let depth = 120;
+        let inner = vec!["1"; 600_000].join(",");
+        let nested = format!("{}{inner}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(nested.len() < 2_000_000);
+        let started = std::time::Instant::now();
+        let v = view_body(&nested, Some("application/json"), false);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(v.text.len() <= MAX_RENDER_BYTES + MAX_RENDER_BYTES / MAX_LINE_LENGTH);
+        assert!(v.notice.unwrap().contains("Not formatted"));
     }
 
     #[test]

@@ -268,6 +268,8 @@ pub enum RunEvent {
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSummary {
+    /// Every execution, without bodies (see [`ExecResult::without_bodies`]):
+    /// a run can make 10,000. [`RunEvent::Finished`] carries each in full.
     pub results: Vec<ExecResult>,
     pub passed: usize,
     pub failed: usize,
@@ -339,7 +341,7 @@ pub async fn run_sequence(
             summary.failed += result.failed();
             let bad = result.error.is_some() || result.failed() > 0;
             on_event(RunEvent::Finished { index, iteration, result: Box::new(result.clone()) });
-            summary.results.push(result);
+            summary.results.push(result.without_bodies());
 
             if bad && options.stop_on_failure {
                 break 'iterations;
@@ -418,6 +420,7 @@ mod tests {
         let c = collection_of(&[login.clone(), me.clone()]);
         let mut scopes = VariableScopes::default();
         let mut events = 0;
+        let mut finished = Vec::new();
         let summary = run_sequence(
             &Engine::new(),
             &[login, me],
@@ -425,14 +428,21 @@ mod tests {
             &mut scopes,
             &RequestSettings::default(),
             &RunOptions::default(),
-            |_| events += 1,
+            |event| {
+                events += 1;
+                if let RunEvent::Finished { result, .. } = event {
+                    finished.push(*result);
+                }
+            },
         )
         .await;
         assert_eq!(events, 4);
         assert_eq!(summary.results.len(), 2);
-        let echo: serde_json::Value =
-            serde_json::from_slice(&summary.results[1].response.as_ref().unwrap().body).unwrap();
+        let echo: serde_json::Value = serde_json::from_slice(&finished[1].response.as_ref().unwrap().body).unwrap();
         assert_eq!(echo["headers"]["authorization"], "Bearer tok-123");
+        // The summary keeps every execution, so not their bodies.
+        assert!(summary.results.iter().all(|r| r.response.as_ref().unwrap().body.is_empty()));
+        assert_eq!(summary.results[1].response.as_ref().unwrap().status, 200);
     }
 
     #[tokio::test(flavor = "multi_thread")]

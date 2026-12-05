@@ -92,22 +92,30 @@ fn unsaved(ctx: &Context, id: &str, title: &str, names: &[String], save: &str, d
         let mut choice = None;
         ui.add_space(14.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::button(ui, None, save, Kind::Primary).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                choice = Some(Choice::Save);
-            }
-            if widgets::button(ui, None, discard, Kind::Danger).clicked() {
-                choice = Some(Choice::Discard);
-            }
-            if widgets::button(ui, None, "Cancel", Kind::Ghost).clicked() {
-                choice = Some(Choice::Cancel);
-            }
+            let save = widgets::button(ui, None, save, Kind::Primary).clicked();
+            let discard = widgets::button(ui, None, discard, Kind::Danger).clicked();
+            let cancel = widgets::button(ui, None, "Cancel", Kind::Ghost).clicked();
+            // Enter clicks a focused button too: the button wins over
+            // Enter's shortcut, so Enter on a focused Cancel cancels.
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            choice = if cancel {
+                Some(Choice::Cancel)
+            } else if discard {
+                Some(Choice::Discard)
+            } else if save || enter {
+                Some(Choice::Save)
+            } else {
+                None
+            };
         });
         choice
     });
     choice.or(dismissed.then_some(Choice::Cancel))
 }
 
-/// The Cancel / Confirm row at the bottom of a dialog.
+/// The Cancel / Confirm row at the bottom of a dialog. Callers check
+/// Cancel before Confirm: Enter on a focused Cancel clicks it while also
+/// being the dialog's shortcut to confirm.
 fn buttons(ui: &mut Ui, confirm: &str, kind: Kind, enabled: bool) -> (bool, bool) {
     let mut ok = false;
     let mut cancel = false;
@@ -146,13 +154,13 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
                 (ok || enter, cancel)
             });
             let (ok, cancel) = result;
-            if ok && !value.trim().is_empty() {
-                ctx.data_mut(|d| d.remove::<bool>(Id::unique("prompt-field").with("init")));
-                return Outcome::Prompt(then.clone(), value.clone());
-            }
             if cancel || dismissed {
                 ctx.data_mut(|d| d.remove::<bool>(Id::unique("prompt-field").with("init")));
                 return Outcome::Close;
+            }
+            if ok && !value.trim().is_empty() {
+                ctx.data_mut(|d| d.remove::<bool>(Id::unique("prompt-field").with("init")));
+                return Outcome::Prompt(then.clone(), value.clone());
             }
             Outcome::Keep
         }
@@ -164,11 +172,14 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
                 let (ok, cancel) = buttons(ui, confirm, if *danger { Kind::DangerSolid } else { Kind::Primary }, true);
                 (ok || enter, cancel)
             });
+            if cancel || dismissed {
+                return Outcome::Close;
+            }
             if ok {
                 app.act((**then).clone());
                 return Outcome::Close;
             }
-            if cancel || dismissed { Outcome::Close } else { Outcome::Keep }
+            Outcome::Keep
         }
 
         Modal::Environments { selected } => environments(app, ctx, selected),
@@ -201,11 +212,14 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
                 let (ok, cancel) = buttons(ui, &format!("{}  Run", icon::PLAY), Kind::Primary, parsed.is_ok());
                 (if ok || enter { parsed.ok() } else { None }, cancel)
             });
+            if cancel || dismissed {
+                return Outcome::Close;
+            }
             if let Some(options) = ok {
                 app.act(Action::StartRun(target.clone(), options));
                 return Outcome::Close;
             }
-            if cancel || dismissed { Outcome::Close } else { Outcome::Keep }
+            Outcome::Keep
         }
         Modal::ImportReport { title, lines } => {
             let (ok, dismissed) = dialog(ctx, "import-report", title, "Some parts couldn't be carried over exactly:", 520.0, |ui| {
@@ -502,11 +516,14 @@ fn folder(app: &mut App, ctx: &Context, tab: &mut MetaTab, draft: &mut Box<apima
         });
         buttons(ui, "Save", Kind::Primary, true)
     });
+    if cancel || dismissed {
+        return Outcome::Close;
+    }
     if ok {
         app.act(Action::SaveFolder(draft.clone()));
         return Outcome::Close;
     }
-    if cancel || dismissed { Outcome::Close } else { Outcome::Keep }
+    Outcome::Keep
 }
 
 fn settings(app: &mut App, ctx: &Context) -> Outcome {

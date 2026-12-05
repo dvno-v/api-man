@@ -676,6 +676,18 @@ pub struct ExecResult {
 }
 
 impl ExecResult {
+    /// This result without the request and response bodies, for keeping
+    /// many: a run's rows and summary, where a 25 MB body each adds up.
+    pub fn without_bodies(mut self) -> ExecResult {
+        if let Some(response) = self.response.as_mut() {
+            response.body = Default::default();
+        }
+        if let Some(sent) = self.sent.as_mut() {
+            sent.body = None;
+        }
+        self
+    }
+
     pub fn passed(&self) -> usize {
         self.tests.iter().filter(|t| t.passed).count()
     }
