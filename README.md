@@ -77,7 +77,10 @@ unchanged.
   `pm.collectionVariables` / `pm.variables`, `pm.request.headers.upsert`, `pm.sendRequest`,
   `pm.execution.setNextRequest` / `skipRequest`, and a CryptoJS subset for request signing.
   The Scripts tab has insertable snippets for common tasks. Variables set by scripts live for the
-  session only, so a token from a login response never lands in a committed file.
+  session only, so a token from a login response never lands in a committed file; a variable a
+  script unsets stays unset for the session, until set again or brought back in *Session
+  variables*. `setTimeout` and `setInterval` wait in real time, and cancelling a send stops its
+  scripts and any `pm.sendRequest` calls they were making.
 - **Assertions**: the Tests tab takes one expression per line, evaluated against `res`, for the
   common "is it a 200" without script boilerplate.
 - **Responses**: status, timing, size, and redirect chain; pretty-printed and highlighted JSON,
@@ -196,7 +199,7 @@ collection, so they can't end up in a commit.
 ## Security notes
 
 - Scripts run in an embedded QuickJS interpreter with no filesystem, process, or network access
-  beyond `pm.sendRequest`, and a time limit. That is a guardrail against mistakes, not a security
+  beyond `pm.sendRequest`, and a time limit: 5 s of running, plus up to 60 s waiting on timers. That is a guardrail against mistakes, not a security
   boundary: as with Postman or Bruno, you're running code you or your team wrote. Read the
   scripts in a third-party collection before running it.
 - Secrets marked in an environment are written only to `*.local.yaml`, which the generated

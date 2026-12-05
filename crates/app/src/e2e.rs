@@ -432,3 +432,27 @@ fn a_new_request_at_a_renamed_requests_old_path_gets_its_own_response() {
     assert!(ws.results.contains_key(&original));
     assert!(!ws.results.contains_key(&renamed));
 }
+
+#[test]
+fn a_script_unset_hides_an_environment_value_for_later_sends() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("u");
+    let mut app = setup(&root, &base);
+    app.apply(Action::CreateRequest(root.clone(), "Forget".into()));
+    let id = find(&app, "Forget").id;
+    {
+        let draft = app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap();
+        draft.url = "{{base_url}}/login".into();
+        draft.scripts.post = "pm.environment.unset('base_url')".into();
+    }
+    app.apply(Action::Send(id.clone()));
+    wait(&mut app, "the first send", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    let ws = app.ws.as_ref().unwrap();
+    assert_eq!(ws.results[&id].error, None);
+    assert!(ws.hidden.contains("base_url"));
+    assert!(!ws.var_lookup().values.contains_key("base_url"), "highlighting agrees");
+    app.apply(Action::Send(id.clone()));
+    wait(&mut app, "the second send", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    assert_eq!(app.ws.as_ref().unwrap().results[&id].error.as_deref(), Some("URL has unresolved variable: {{base_url}}"));
+}

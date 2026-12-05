@@ -19,6 +19,7 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -33,6 +34,25 @@ use crate::model::{
 
 /// Scripts are cut off here so an accidental `while (true)` cannot wedge the app.
 pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a script's timers may keep it waiting in all. Waiting isn't
+/// running, so it doesn't count against [`SCRIPT_TIMEOUT`], but an interval
+/// nobody clears must still end.
+pub const MAX_TIMER_WAIT: Duration = Duration::from_secs(60);
+
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, during which any script on this thread stops as soon as
+/// `cancel` is set: mid-JavaScript, while waiting on a timer, or before its
+/// next `pm.sendRequest`. (The send hook itself should watch it too.)
+pub fn with_cancel<R>(cancel: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
+    let out = f();
+    CANCEL.with(|c| *c.borrow_mut() = None);
+    out
+}
 
 /// The engine's heap cap, so a runaway allocation fails the script, not the app.
 const MEMORY_LIMIT: usize = 128 * 1024 * 1024;
@@ -175,9 +195,13 @@ pub(crate) fn post_response_with_timeout(
 // ---------------------------------------------------------------- context JSON
 
 fn scopes_json(scopes: &VariableScopes) -> serde_json::Value {
+    // Names an earlier script unset stay unset in this one.
+    let visible = |map: &crate::model::VarMap| -> crate::model::VarMap {
+        map.iter().filter(|(k, _)| !scopes.hidden.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
     json!({
-        "collection": scopes.collection,
-        "environment": scopes.environment,
+        "collection": visible(&scopes.collection),
+        "environment": visible(&scopes.environment),
         "runtime": scopes.runtime,
     })
 }
@@ -244,11 +268,52 @@ struct Budget {
     deadline: Cell<Instant>,
     timed_out: Cell<bool>,
     timeout: Duration,
+    /// Time spent sleeping for timers so far.
+    waited: Cell<Duration>,
+    timers_ran_out: Cell<bool>,
+    cancel: Option<Arc<AtomicBool>>,
+    cancelled: Cell<bool>,
 }
 
 impl Budget {
     fn extend(&self, by: Duration) {
         self.deadline.set(self.deadline.get() + by);
+    }
+
+    /// True once the caller has cancelled; remembers it.
+    fn cancelled(&self) -> bool {
+        if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.cancelled.set(true);
+        }
+        self.cancelled.get()
+    }
+
+    /// Out of time or cancelled. Checked between callbacks too: a stream of
+    /// short timer callbacks may never trip the interrupt handler.
+    fn stopped(&self) -> bool {
+        if Instant::now() >= self.deadline.get() {
+            self.timed_out.set(true);
+        }
+        self.timed_out.get() || self.cancelled()
+    }
+
+    /// Sleeps up to `wait` for a timer, in short slices so cancelling is
+    /// prompt. The time is added back to the budget. False: stop the script.
+    fn sleep_for_timer(&self, wait: Duration) -> bool {
+        if self.waited.get() + wait > MAX_TIMER_WAIT {
+            self.timers_ran_out.set(true);
+            return false;
+        }
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if self.cancelled() {
+                return false;
+            }
+            std::thread::sleep((until - Instant::now()).min(Duration::from_millis(20)));
+        }
+        self.waited.set(self.waited.get() + wait);
+        self.extend(wait);
+        true
     }
 }
 
@@ -329,9 +394,16 @@ fn execute_inner(
         deadline: Cell::new(Instant::now() + timeout),
         timed_out: Cell::new(false),
         timeout,
+        waited: Cell::new(Duration::ZERO),
+        timers_ran_out: Cell::new(false),
+        cancel: CANCEL.with(|c| c.borrow().clone()),
+        cancelled: Cell::new(false),
     });
     let watch = Rc::clone(&budget);
     runtime.set_interrupt_handler(Some(Box::new(move || {
+        if watch.cancelled() {
+            return true;
+        }
         if Instant::now() >= watch.deadline.get() {
             watch.timed_out.set(true);
             true
@@ -365,7 +437,7 @@ fn execute_inner(
 
         drive(&ctx, &queue, send, &budget, &mut host_error);
 
-        if !budget.timed_out.get()
+        if !budget.stopped()
             && let Ok(assert) = globals.get::<_, Function>("__am_assert")
         {
             for expression in asserts {
@@ -381,8 +453,12 @@ fn execute_inner(
             }
         }
 
-        if budget.timed_out.get() {
+        if budget.cancelled() {
+            host_error = Some("Script cancelled".into());
+        } else if budget.timed_out.get() {
             host_error = Some(format!("Script timed out after {} ms", budget.timeout.as_millis()));
+        } else if budget.timers_ran_out.get() {
+            host_error = Some(format!("Script timers kept it waiting over {} s (an interval never cleared?)", MAX_TIMER_WAIT.as_secs()));
         }
 
         // Collecting results must not be cut off by an expired budget.
@@ -409,7 +485,7 @@ fn drive(
 ) {
     let globals = ctx.globals();
     loop {
-        if budget.timed_out.get() {
+        if budget.stopped() {
             return;
         }
         if let Err(job) = ctx.drain_jobs() {
@@ -428,6 +504,9 @@ fn drive(
         if !pending.is_empty() {
             let Ok(done) = globals.get::<_, Function>("__am_send_done") else { return };
             for (id, spec) in pending {
+                if budget.stopped() {
+                    return;
+                }
                 let started = Instant::now();
                 let result = perform_send(send, &spec);
                 budget.extend(started.elapsed());
@@ -442,6 +521,15 @@ fn drive(
             continue;
         }
 
+        // Nothing else to do: wait for the next timer, then run it.
+        let Ok(next_timer) = globals.get::<_, Function>("__am_next_timer") else { return };
+        let wait = next_timer.call::<_, f64>(()).unwrap_or(-1.0);
+        if wait < 0.0 {
+            return;
+        }
+        if wait > 0.0 && !budget.sleep_for_timer(Duration::from_secs_f64(wait / 1000.0)) {
+            return;
+        }
         let Ok(run_timer) = globals.get::<_, Function>("__am_run_timer") else { return };
         match run_timer.call::<_, bool>(()) {
             Ok(true) => continue,

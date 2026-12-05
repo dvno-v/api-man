@@ -690,6 +690,16 @@ fn session(app: &mut App, ctx: &Context, rows: &mut Vec<KeyValue>) -> Outcome {
             opts.key_hint = "Variable";
             changed = kv::editor(ui, rows, opts);
         });
+        if !ws.hidden.is_empty() {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let names = ws.hidden.iter().map(|n| format!("{{{{{n}}}}}")).collect::<Vec<_>>().join(", ");
+                ui.label(RichText::new(format!("Unset by a script, so hidden from every scope: {names}.")).size(12.0).color(Palette::of(ui.ctx()).text_dim));
+                if ui.link(RichText::new("Bring them back").size(12.0)).clicked() {
+                    ws.hidden.clear();
+                }
+            });
+        }
         ui.add_space(12.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::button(ui, Some(icon::BROOM), "Clear all", Kind::Danger).clicked() {
@@ -702,6 +712,7 @@ fn session(app: &mut App, ctx: &Context, rows: &mut Vec<KeyValue>) -> Outcome {
     }
     if clear {
         ws.runtime.clear();
+        ws.hidden.clear();
         rows.clear();
     }
     if dismissed { Outcome::Close } else { Outcome::Keep }

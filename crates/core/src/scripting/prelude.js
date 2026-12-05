@@ -1231,15 +1231,34 @@
 
   // ------------------------------------------------------------------- timers
 
-  function setTimeoutShim(fn, ms) {
-    const args = Array.prototype.slice.call(arguments, 2);
+  // Each timer is due at a real time; the host sleeps until the earliest
+  // one (see __am_next_timer). Equal times run in the order they were set.
+  function addTimer(fn, ms, args, every) {
+    const delay = Math.max(0, Number(ms) || 0);
     const id = ++state.timerSeq;
-    state.timers.push({ id: id, ms: Number(ms) || 0, fn: fn, args: args });
+    state.timers.push({ id: id, seq: id, due: Date.now() + delay, delay: delay, every: every, fn: fn, args: args });
     return id;
+  }
+
+  function setTimeoutShim(fn, ms) {
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), false);
+  }
+
+  function setIntervalShim(fn, ms) {
+    return addTimer(fn, ms, Array.prototype.slice.call(arguments, 2), true);
   }
 
   function clearTimeoutShim(id) {
     state.timers = state.timers.filter((t) => t.id !== id);
+  }
+
+  function earliestTimer() {
+    let next = -1;
+    for (let i = 0; i < state.timers.length; i++) {
+      const t = state.timers[i];
+      if (next < 0 || t.due < state.timers[next].due || (t.due === state.timers[next].due && t.seq < state.timers[next].seq)) next = i;
+    }
+    return next;
   }
 
   // ------------------------------------------------------------------- pm.*
@@ -1336,7 +1355,7 @@
     crypto: { randomUUID: uuid },
     setTimeout: setTimeoutShim,
     clearTimeout: clearTimeoutShim,
-    setInterval: setTimeoutShim,
+    setInterval: setIntervalShim,
     clearInterval: clearTimeoutShim,
     setImmediate: (fn) => setTimeoutShim(fn, 0),
     postman: legacy,
@@ -1385,13 +1404,21 @@
     else deliver(new Error(outcome.error), null);
   });
 
+  /** Milliseconds until the next timer is due (0: now), or -1 for none. */
+  hide('__am_next_timer', function () {
+    const next = earliestTimer();
+    if (next < 0) return -1;
+    return Math.max(0, state.timers[next].due - Date.now());
+  });
+
+  /** Runs the earliest timer; an interval is set again for its next turn. */
   hide('__am_run_timer', function () {
-    if (state.timers.length === 0) return false;
-    let next = 0;
-    for (let i = 1; i < state.timers.length; i++) {
-      if (state.timers[i].ms < state.timers[next].ms) next = i;
-    }
+    const next = earliestTimer();
+    if (next < 0) return false;
     const timer = state.timers.splice(next, 1)[0];
+    if (timer.every) {
+      state.timers.push(Object.assign({}, timer, { seq: ++state.timerSeq, due: Date.now() + Math.max(1, timer.delay) }));
+    }
     try {
       if (typeof timer.fn === 'function') timer.fn.apply(undefined, timer.args);
     } catch (err) {

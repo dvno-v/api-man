@@ -683,24 +683,48 @@ pub struct VariableScopes {
     pub environment: VarMap,
     /// Set at runtime by scripts; survives for the life of the app session.
     pub runtime: VarMap,
+    /// Unset by scripts (`pm.environment.unset`, ...): hidden from the
+    /// environment and collection for the session, as the script saw it,
+    /// until set again or cleared.
+    pub hidden: std::collections::BTreeSet<String>,
 }
 
 impl VariableScopes {
     /// One lookup table: runtime beats environment beats collection.
     pub fn flatten(&self) -> VarMap {
         let mut out = self.collection.clone();
-        for (k, v) in self.environment.iter().chain(self.runtime.iter()) {
+        for (k, v) in self.environment.iter() {
+            out.insert(k.clone(), v.clone());
+        }
+        out.retain(|k, _| !self.hidden.contains(k));
+        for (k, v) in self.runtime.iter() {
             out.insert(k.clone(), v.clone());
         }
         out
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.runtime
-            .get(name)
-            .or_else(|| self.environment.get(name))
-            .or_else(|| self.collection.get(name))
-            .map(String::as_str)
+        if let Some(value) = self.runtime.get(name) {
+            return Some(value);
+        }
+        if self.hidden.contains(name) {
+            return None;
+        }
+        self.environment.get(name).or_else(|| self.collection.get(name)).map(String::as_str)
+    }
+
+    /// Records a script's set (`Some`) or unset (`None`) in the session.
+    pub fn apply_change(&mut self, name: &str, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                self.runtime.insert(name.to_string(), value.to_string());
+                self.hidden.remove(name);
+            }
+            None => {
+                self.runtime.shift_remove(name);
+                self.hidden.insert(name.to_string());
+            }
+        }
     }
 }
 

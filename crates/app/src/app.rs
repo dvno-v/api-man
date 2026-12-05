@@ -201,6 +201,9 @@ pub struct Workspace {
     /// Variables set by scripts. Session only: a token pulled from a login
     /// response is exactly what must never land in a committed file.
     pub runtime: VarMap,
+    /// Names scripts unset this session, hidden from every scope until set
+    /// again or cleared in the Session variables dialog.
+    pub hidden: std::collections::BTreeSet<String>,
     pub tabs: Vec<String>,
     pub active: Option<String>,
     pub drafts: HashMap<String, RequestNode>,
@@ -293,6 +296,7 @@ impl Workspace {
             collection: rows_to_map(&self.collection.variables),
             environment: self.active_environment().map(|e| rows_to_map(&e.values)).unwrap_or_default(),
             runtime: self.runtime.clone(),
+            hidden: self.hidden.clone(),
         }
     }
 
@@ -300,10 +304,10 @@ impl Workspace {
     pub fn var_lookup(&self) -> crate::widgets::VarLookup {
         let scopes = self.scopes();
         let mut sources = HashMap::new();
-        for name in scopes.collection.keys() {
+        for name in scopes.collection.keys().filter(|n| !scopes.hidden.contains(*n)) {
             sources.insert(name.clone(), "collection");
         }
-        for name in scopes.environment.keys() {
+        for name in scopes.environment.keys().filter(|n| !scopes.hidden.contains(*n)) {
             sources.insert(name.clone(), "environment");
         }
         for name in scopes.runtime.keys() {
@@ -428,32 +432,31 @@ pub struct App {
 }
 
 /// Differences between two runtime scopes, as set/unset operations.
-fn runtime_changes(before: &VarMap, after: &VarMap) -> Vec<(String, Option<String>)> {
+/// What a send did to the session: sets, and unsets (`None`). Applied to the
+/// workspace afterwards, since other sends may have changed it meanwhile.
+fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(String, Option<String>)> {
     let mut changes = Vec::new();
-    for (k, v) in after {
-        if before.get(k) != Some(v) {
+    for (k, v) in &after.runtime {
+        if before.runtime.get(k) != Some(v) {
             changes.push((k.clone(), Some(v.clone())));
         }
     }
-    for k in before.keys() {
-        if !after.contains_key(k) {
+    for k in before.runtime.keys().chain(after.hidden.iter()) {
+        let newly_unset = !after.runtime.contains_key(k) && (before.runtime.contains_key(k) || !before.hidden.contains(k));
+        if newly_unset && after.hidden.contains(k) && !changes.iter().any(|(n, _)| n == k) {
             changes.push((k.clone(), None));
         }
     }
     changes
 }
 
-fn apply_changes(runtime: &mut VarMap, changes: Vec<(String, Option<String>)>) {
-    for (k, v) in changes {
-        match v {
-            Some(v) => {
-                runtime.insert(k, v);
-            }
-            None => {
-                runtime.shift_remove(&k);
-            }
-        }
+fn apply_changes(ws: &mut Workspace, changes: Vec<(String, Option<String>)>) {
+    let mut scopes = VariableScopes { runtime: std::mem::take(&mut ws.runtime), hidden: std::mem::take(&mut ws.hidden), ..VariableScopes::default() };
+    for (name, value) in changes {
+        scopes.apply_change(&name, value.as_deref());
     }
+    ws.runtime = scopes.runtime;
+    ws.hidden = scopes.hidden;
 }
 
 impl App {
@@ -532,7 +535,7 @@ impl App {
                     let Some(id) = ws.sending.iter().find(|(_, s)| s.token == token).map(|(id, _)| id.clone()) else { continue };
                     ws.sending.remove(&id);
                     ws.ui.send_started.remove(&id);
-                    apply_changes(&mut ws.runtime, changes);
+                    apply_changes(ws, changes);
                     let mut result = *result;
                     result.request_id = id.clone();
                     ws.results.insert(id, result);
@@ -553,7 +556,7 @@ impl App {
                 }
                 Msg::RunDone { root, summary, changes } => {
                     let Some(ws) = self.ws.as_mut().filter(|ws| ws.root() == root) else { continue };
-                    apply_changes(&mut ws.runtime, changes);
+                    apply_changes(ws, changes);
                     if let Some(run) = ws.run.as_mut() {
                         run.current = None;
                         run.finished = Some(Instant::now());
@@ -657,6 +660,7 @@ impl App {
             environments,
             active_env,
             runtime: VarMap::new(),
+            hidden: Default::default(),
             tabs: Vec::new(),
             active: None,
             drafts: HashMap::new(),
@@ -1400,10 +1404,10 @@ impl App {
         let root = ws.root().to_path_buf();
 
         let handle = self.rt.spawn(async move {
-            let before = scopes.runtime.clone();
+            let before = scopes.clone();
             let info = ScriptInfo { request_name: request.name.clone(), request_id: request.id.clone(), iteration: 0, iteration_count: 1 };
             let outcome = runner::run_request(&engine, &request, &collection, &mut scopes, &settings, info).await;
-            let changes = runtime_changes(&before, &scopes.runtime);
+            let changes = runtime_changes(&before, &scopes);
             let _ = tx.send(Msg::Sent { root, token, result: Box::new(outcome.result), changes });
             ctx.request_repaint();
         });
@@ -1440,7 +1444,7 @@ impl App {
         let run_options = options.clone();
 
         let handle = self.rt.spawn(async move {
-            let before = scopes.runtime.clone();
+            let before = scopes.clone();
             let progress_tx = tx.clone();
             let progress_ctx = ctx.clone();
             let progress_root = root.clone();
@@ -1449,7 +1453,7 @@ impl App {
                 progress_ctx.request_repaint();
             })
             .await;
-            let changes = runtime_changes(&before, &scopes.runtime);
+            let changes = runtime_changes(&before, &scopes);
             let _ = tx.send(Msg::RunDone { root, summary, changes });
             ctx.request_repaint();
         });
@@ -1627,12 +1631,14 @@ mod tests {
 
     #[test]
     fn runtime_changes_capture_sets_and_unsets() {
-        let before: VarMap = [("a".to_string(), "1".to_string()), ("b".to_string(), "2".to_string())].into_iter().collect();
-        let after: VarMap = [("a".to_string(), "1".to_string()), ("c".to_string(), "3".to_string())].into_iter().collect();
+        let map = |pairs: &[(&str, &str)]| -> VarMap { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let before = VariableScopes { runtime: map(&[("a", "1"), ("b", "2")]), ..VariableScopes::default() };
+        let mut after = before.clone();
+        after.apply_change("c", Some("3"));
+        after.apply_change("b", None);
+        after.apply_change("token", None);
         let changes = runtime_changes(&before, &after);
-        assert_eq!(changes, vec![("c".to_string(), Some("3".to_string())), ("b".to_string(), None)]);
-        let mut target = before.clone();
-        apply_changes(&mut target, changes);
-        assert_eq!(target, after);
+        assert_eq!(changes, vec![("c".to_string(), Some("3".to_string())), ("b".to_string(), None), ("token".to_string(), None)]);
+        assert_eq!(after.hidden.iter().collect::<Vec<_>>(), ["b", "token"]);
     }
 }

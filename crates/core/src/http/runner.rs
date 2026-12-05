@@ -6,6 +6,8 @@
 //! Variables a pre-request script sets are visible to the build step, so a
 //! script that fetches a token can put it straight into `{{token}}`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::http::build::{build_request, BuildOptions};
@@ -48,22 +50,33 @@ fn failure_message(label: &str, kind: &str, error: &str) -> String {
     }
 }
 
-/// Folds variables a script set or unset into the runtime scope.
+/// Folds variables a script set or unset into the session. An unset hides
+/// the name from the other scopes too, as it did inside the script.
 fn absorb(scopes: &mut VariableScopes, outcome: &ScriptOutcome) {
     for (name, value) in &outcome.runtime_vars {
-        match value {
-            Some(value) => {
-                scopes.runtime.insert(name.clone(), value.clone());
-            }
-            None => {
-                scopes.runtime.shift_remove(name);
-            }
-        }
+        scopes.apply_change(name, value.as_deref());
+    }
+}
+
+/// Sets its flag when dropped: when the task running a script is aborted,
+/// the script (on another thread) learns of it and stops.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn until_set(flag: &AtomicBool) {
+    while !flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
 /// Runs a script on the blocking pool with a `pm.sendRequest` hook wired to
-/// the real engine.
+/// the real engine. Aborting the caller stops the script, a send it has in
+/// flight, and any it would start.
 async fn run_script<F>(engine: &Engine, settings: &RequestSettings, call: F) -> ScriptOutcome
 where
     F: FnOnce(scripting::SendHook<'_>) -> ScriptOutcome + Send + 'static,
@@ -71,11 +84,22 @@ where
     let engine = engine.clone();
     let settings = settings.clone();
     let handle = tokio::runtime::Handle::current();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(Arc::clone(&cancel));
     let joined = tokio::task::spawn_blocking(move || {
+        let watch = Arc::clone(&cancel);
         let hook = move |mut sent: SentRequest| -> Result<crate::model::HttpResponse, String> {
-            handle.block_on(engine.execute(&mut sent, &settings)).map_err(|e| e.0)
+            if watch.load(Ordering::Relaxed) {
+                return Err("Request cancelled".into());
+            }
+            handle.block_on(async {
+                tokio::select! {
+                    result = engine.execute(&mut sent, &settings) => result.map_err(|e| e.0),
+                    () = until_set(&watch) => Err("Request cancelled".into()),
+                }
+            })
         };
-        call(&hook)
+        scripting::with_cancel(cancel, || call(&hook))
     })
     .await;
     joined.unwrap_or_else(|err| ScriptOutcome { error: Some(format!("the script engine crashed: {err}")), ..ScriptOutcome::default() })
@@ -463,5 +487,64 @@ mod tests {
         let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
         assert!(out.result.error.is_none(), "{:?}", out.result.error);
         assert_eq!(scopes.runtime.get("fetched").map(String::as_str), Some("tok-123"));
+    }
+
+    /// A server that counts connections and answers each after `delay`.
+    fn counting_server(delay: std::time::Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(delay);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+                });
+            }
+        });
+        (base, hits)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborting_a_send_stops_its_script_and_the_requests_it_makes() {
+        let (base, hits) = counting_server(std::time::Duration::from_millis(150));
+        let mut r = request("loop", &format!("{base}/main"));
+        r.scripts.pre = format!(
+            "for (let i = 0; i < 40; i++) await new Promise((ok) => pm.sendRequest('{base}/side', () => ok()));"
+        );
+        let c = collection_of(&[r.clone()]);
+        let task = tokio::spawn(async move {
+            let mut scopes = VariableScopes::default();
+            run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        task.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let at_abort = hits.load(Ordering::SeqCst);
+        assert!(at_abort >= 1, "the script was sending");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), at_abort, "no requests after the abort");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unset_in_one_script_holds_for_the_next_and_the_build() {
+        let server = TestServer::start();
+        let mut r = request("get", &server.url("/echo?t={{token}}"));
+        r.scripts.pre = "console.log(String(pm.environment.get('token')))".into();
+        let mut c = collection_of(&[r.clone()]);
+        c.scripts.pre = "pm.environment.unset('token')".into();
+        let mut scopes = VariableScopes::default();
+        scopes.environment.insert("token".into(), "secret".into());
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        assert_eq!(out.result.console.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["undefined"]);
+        // Before, the build quietly fell back to the environment's value.
+        assert_eq!(out.result.error.as_deref(), Some("URL has unresolved variable: {{token}}"));
+        assert!(out.result.sent.is_none());
+        assert!(scopes.hidden.contains("token"));
     }
 }

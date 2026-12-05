@@ -757,3 +757,106 @@ fn runaway_allocation_is_a_script_error_not_a_crash() {
     let outcome = pre("const a = []; for (;;) a.push('x'.repeat(1 << 20))");
     assert!(outcome.error.is_some());
 }
+
+#[test]
+fn set_timeout_waits_for_real_time() {
+    let started = std::time::Instant::now();
+    let outcome = pre(
+        r#"const t0 = Date.now();
+           await new Promise((done) => setTimeout(done, 150));
+           console.log(String(Date.now() - t0 >= 140));"#,
+    );
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.console[0].text, "true");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(140));
+}
+
+#[test]
+fn waiting_on_a_timer_is_not_running_time() {
+    let outcome = pre_request_with_timeout(
+        r#"await new Promise((done) => setTimeout(done, 300)); console.log("woke")"#,
+        &scopes(),
+        &request(),
+        &info(),
+        None,
+        std::time::Duration::from_millis(100),
+    );
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.console[0].text, "woke");
+}
+
+#[test]
+fn an_interval_repeats_until_cleared() {
+    let outcome = pre(
+        r#"let n = 0;
+           await new Promise((done) => {
+             const id = setInterval(() => { n += 1; if (n === 3) { clearInterval(id); done(); } }, 10);
+           });
+           setTimeout(() => console.log(String(n)), 40);"#,
+    );
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.console[0].text, "3");
+}
+
+#[test]
+fn equal_delays_run_in_the_order_they_were_set() {
+    let outcome = pre(r#"for (const n of ["a", "b", "c"]) setTimeout(() => console.log(n), 5)"#);
+    let lines: Vec<&str> = outcome.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["a", "b", "c"]);
+}
+
+/// Runs `code` on another thread, cancelling it after `after`.
+fn cancelled_after(code: &'static str, after: std::time::Duration) -> (ScriptOutcome, std::time::Duration) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let flag = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = with_cancel(flag, || run_pre_request(code, &scopes(), &request(), &info(), None));
+            (outcome, started.elapsed())
+        })
+    };
+    std::thread::sleep(after);
+    flag.store(true, Ordering::Relaxed);
+    worker.join().unwrap()
+}
+
+#[test]
+fn cancelling_stops_a_busy_script() {
+    let (outcome, took) = cancelled_after("while (true) {}", std::time::Duration::from_millis(50));
+    assert_eq!(outcome.error.as_deref(), Some("Script cancelled"));
+    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}
+
+#[test]
+fn cancelling_stops_a_timer_wait() {
+    let (outcome, took) = cancelled_after(
+        r#"await new Promise((done) => setTimeout(done, 3000)); console.log("ran")"#,
+        std::time::Duration::from_millis(50),
+    );
+    assert_eq!(outcome.error.as_deref(), Some("Script cancelled"));
+    assert!(outcome.console.is_empty());
+    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}
+
+#[test]
+fn an_earlier_unset_hides_the_name_from_every_scope() {
+    let mut s = scopes();
+    s.environment.insert("token".into(), "from-env".into());
+    s.collection.insert("token".into(), "from-collection".into());
+    s.apply_change("token", None);
+    assert_eq!(s.get("token"), None);
+    assert!(!s.flatten().contains_key("token"));
+    let outcome = run_pre_request(
+        r#"console.log(String(pm.environment.get("token")), String(pm.collectionVariables.get("token")), String(pm.variables.has("token")))"#,
+        &s,
+        &request(),
+        &info(),
+        None,
+    );
+    assert_eq!(outcome.console[0].text, "undefined undefined false");
+    s.apply_change("token", Some("again"));
+    assert_eq!(s.get("token"), Some("again"));
+    assert!(s.hidden.is_empty());
+}
