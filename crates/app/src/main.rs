@@ -36,6 +36,14 @@ impl ApiMan {
 
 impl eframe::App for ApiMan {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Closing the window with unsaved edits asks first.
+        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed {
+            let names = self.app.dirty_names();
+            if !names.is_empty() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.app.modal = Some(app::Modal::Quit { names });
+            }
+        }
         self.app.drain_messages();
         ui::draw(&mut self.app, ui);
         self.app.apply_actions();
@@ -52,6 +60,7 @@ impl eframe::App for ApiMan {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.app.remember_tabs();
         eframe::set_value(storage, PREFS_KEY, &self.app.prefs);
     }
 

@@ -583,6 +583,13 @@ const SNIPPETS_POST: &[(&str, &str)] = &[
     ("Log the response", "console.log(pm.response.json());\n"),
 ];
 
+fn insert_snippet(code: &mut String, snippet: &str) {
+    if !code.is_empty() && !code.ends_with('\n') {
+        code.push('\n');
+    }
+    code.push_str(snippet);
+}
+
 fn scripts_tab(ui: &mut Ui, id: &str, draft: &mut RequestNode) {
     let p = Palette::of(ui.ctx());
     let which_id = Id::unique(("script-which", id));
@@ -600,12 +607,24 @@ fn scripts_tab(ui: &mut Ui, id: &str, draft: &mut RequestNode) {
         ui.add_space(8.0);
         ui.label(RichText::new(if post { "Runs after the response arrives: tests, extracting values." } else { "Runs before the request is built: set variables, sign, add headers." }).size(12.0).color(p.text_faint));
     });
+    let snippets = if post { SNIPPETS_POST } else { SNIPPETS_PRE };
+    let wide = ui.available_width() > 620.0;
+    if !wide {
+        // No room for the side list: offer the snippets as a menu instead.
+        ui.add_space(6.0);
+        let code = if post { &mut draft.scripts.post } else { &mut draft.scripts.pre };
+        widgets::dropdown(ui, ("snippet-menu", post), RichText::new(format!("{}  Insert a snippet", icon::MAGIC_WAND)).into(), 200.0, |ui| {
+            for (label, snippet) in snippets {
+                if widgets::choice(ui, false, *label) {
+                    insert_snippet(code, snippet);
+                }
+            }
+        });
+    }
     ui.ctx().data_mut(|d| d.insert_temp(which_id, post));
     ui.add_space(10.0);
 
-    let snippets = if post { SNIPPETS_POST } else { SNIPPETS_PRE };
     let code = if post { &mut draft.scripts.post } else { &mut draft.scripts.pre };
-    let wide = ui.available_width() > 620.0;
     ui.horizontal_top(|ui| {
         let editor_w = if wide { ui.available_width() - 214.0 } else { ui.available_width() };
         let h = ui.available_height();
@@ -626,10 +645,7 @@ fn scripts_tab(ui: &mut Ui, id: &str, draft: &mut RequestNode) {
                                     .min_size(vec2(196.0, 24.0)),
                             );
                             if r.on_hover_text(RichText::new(*snippet).font(theme::mono(11.5))).clicked() {
-                                if !code.is_empty() && !code.ends_with('\n') {
-                                    code.push('\n');
-                                }
-                                code.push_str(snippet);
+                                insert_snippet(code, snippet);
                             }
                         }
                         ui.add_space(10.0);

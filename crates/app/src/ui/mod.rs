@@ -76,7 +76,9 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     } else if pressed(cmd, Key::Enter) {
         app.act(Action::SendActive);
     }
-    if pressed(cmd, Key::S) {
+    if pressed(shift, Key::S) {
+        app.act(Action::SaveAll);
+    } else if pressed(cmd, Key::S) {
         app.act(Action::SaveActive);
     }
     if pressed(cmd, Key::N) {
@@ -291,6 +293,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+K", "Search requests and commands"),
     ("Ctrl+Enter", "Send the request"),
     ("Ctrl+S", "Save the request"),
+    ("Ctrl+Shift+S", "Save all requests"),
     ("Ctrl+N", "New request"),
     ("Ctrl+W", "Close the tab"),
     ("Ctrl+L", "Focus the URL"),

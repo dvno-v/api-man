@@ -40,11 +40,19 @@ pub struct Prefs {
     pub theme: ThemeChoice,
     pub split: Split,
     pub wrap_response: bool,
+    /// Open tabs per collection folder, restored when it is opened again.
+    pub open_tabs: std::collections::BTreeMap<String, OpenTabs>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OpenTabs {
+    pub tabs: Vec<String>,
+    pub active: Option<String>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, split: Split::Columns, wrap_response: true }
+        Prefs { theme: ThemeChoice::System, split: Split::Columns, wrap_response: true, open_tabs: Default::default() }
     }
 }
 
@@ -122,6 +130,7 @@ pub enum Modal {
     RunSetup { target: PathBuf, label: String, count: usize, iterations: String, delay: String, stop_on_failure: bool },
     ImportReport { title: String, lines: Vec<String> },
     Shortcuts,
+    Quit { names: Vec<String> },
 }
 
 /// One finished row in the runner.
@@ -261,6 +270,9 @@ pub enum Action {
     NextTab(i32),
     Save(String),
     SaveActive,
+    SaveAll,
+    /// Close the window; `save` writes unsaved edits first.
+    Quit { save: bool },
     Revert(String),
 
     PromptRename { folder: bool, id: String, name: String },
@@ -338,6 +350,8 @@ pub struct App {
     pub toasts: Vec<Toast>,
     next_toast: u64,
     pub actions: Vec<Action>,
+    /// Set once the user chose to quit despite unsaved edits.
+    pub quit_confirmed: bool,
 }
 
 /// Differences between two runtime scopes, as set/unset operations.
@@ -395,6 +409,7 @@ impl App {
             toasts: Vec::new(),
             next_toast: 0,
             actions: Vec::new(),
+            quit_confirmed: false,
         };
         if let Some(dir) = app.app_state.active_dir.clone()
             && Path::new(&dir).is_dir() {
@@ -538,6 +553,7 @@ impl App {
         })
         .ok();
 
+        self.remember_tabs();
         if let Some(old) = self.ws.take() {
             for handle in old.sending.values() {
                 handle.abort();
@@ -564,6 +580,38 @@ impl App {
             env_save_at: None,
         });
         self.modal = None;
+
+        let saved = self.prefs.open_tabs.get(&root.to_string_lossy().into_owned()).cloned().unwrap_or_default();
+        for id in &saved.tabs {
+            self.open_request(id);
+        }
+        if let Some(ws) = self.ws.as_mut() {
+            if let Some(active) = saved.active.filter(|a| ws.tabs.contains(a)) {
+                ws.active = Some(active);
+            }
+        }
+    }
+
+    /// Records the open tabs of the current collection in the preferences.
+    pub fn remember_tabs(&mut self) {
+        let Some(ws) = self.ws.as_ref() else { return };
+        let tabs: Vec<String> = ws.tabs.iter().filter(|t| *t != RUNNER_TAB).cloned().collect();
+        let active = ws.active.clone().filter(|a| a != RUNNER_TAB);
+        let key = ws.root().to_string_lossy().into_owned();
+        if tabs.is_empty() {
+            self.prefs.open_tabs.remove(&key);
+        } else {
+            self.prefs.open_tabs.insert(key, OpenTabs { tabs, active });
+        }
+        // Forget collections that are no longer in the recent list.
+        let known: HashSet<&str> = self.app_state.workspaces.iter().map(|w| w.root_dir.as_str()).collect();
+        self.prefs.open_tabs.retain(|root, _| known.contains(root.as_str()));
+    }
+
+    /// Requests with unsaved edits, by name.
+    pub fn dirty_names(&self) -> Vec<String> {
+        let Some(ws) = self.ws.as_ref() else { return Vec::new() };
+        ws.tabs.iter().filter(|id| ws.is_dirty(id)).filter_map(|id| ws.drafts.get(id).map(|d| d.name.clone())).collect()
     }
 
     /// Re-reads the tree from disk, keeping open tabs and unsaved edits. A
@@ -734,6 +782,23 @@ impl App {
                     && id != RUNNER_TAB {
                         self.save(&id);
                     }
+            }
+            Action::SaveAll => {
+                let dirty: Vec<String> = self.ws.as_ref().map(|ws| ws.tabs.iter().filter(|id| ws.is_dirty(id)).cloned().collect()).unwrap_or_default();
+                let count = dirty.len();
+                for id in dirty {
+                    self.save(&id);
+                }
+                if count > 0 {
+                    self.toast(ToastKind::Success, format!("Saved {count} request{}", if count == 1 { "" } else { "s" }), "");
+                }
+            }
+            Action::Quit { save } => {
+                if save {
+                    self.apply(Action::SaveAll);
+                }
+                self.quit_confirmed = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::Revert(id) => {
                 if let Some(ws) = self.ws.as_mut()

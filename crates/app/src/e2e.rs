@@ -212,3 +212,28 @@ fn external_edits_reload_and_keep_unsaved_drafts() {
     app.refresh();
     assert!(!app.ws.as_ref().unwrap().tabs.contains(&b));
 }
+
+#[test]
+fn open_tabs_come_back_and_quit_lists_unsaved_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("t");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateRequest(root.clone(), "One".into()));
+    app.apply(Action::CreateRequest(root.clone(), "Two".into()));
+    let one = find(&app, "One").id;
+    app.apply(Action::SetActive(one.clone()));
+    app.ws.as_mut().unwrap().drafts.get_mut(&one).unwrap().url = "https://edited".into();
+    assert_eq!(app.dirty_names(), vec!["One".to_string()]);
+
+    app.remember_tabs();
+    let prefs = app.prefs.clone();
+    let mut reopened = App::new(egui::Context::default(), prefs, None);
+    reopened.app_state = app.app_state.clone();
+    reopened.load_workspace(root.clone());
+    let ws = reopened.ws.as_ref().unwrap();
+    assert_eq!(ws.tabs.len(), 2);
+    assert_eq!(ws.active.as_deref(), Some(one.as_str()));
+
+    app.apply(Action::SaveAll);
+    assert!(app.dirty_names().is_empty());
+}

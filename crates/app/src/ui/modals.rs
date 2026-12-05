@@ -190,6 +190,47 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
             });
             if ok || dismissed { Outcome::Close } else { Outcome::Keep }
         }
+        Modal::Quit { names } => {
+            let subtitle = match names.len() {
+                1 => format!("\u{201c}{}\u{201d} has unsaved edits.", names[0]),
+                n => format!("{n} requests have unsaved edits: {}.", names.join(", ")),
+            };
+            #[derive(Clone, Copy)]
+            enum Choice {
+                Save,
+                Discard,
+                Cancel,
+            }
+            let (choice, dismissed) = dialog(ctx, "quit", "Save before quitting?", &subtitle, 460.0, |ui| {
+                let mut choice = None;
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(ui, None, "Save all and quit", Kind::Primary).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        choice = Some(Choice::Save);
+                    }
+                    if widgets::button(ui, None, "Quit without saving", Kind::Danger).clicked() {
+                        choice = Some(Choice::Discard);
+                    }
+                    if widgets::button(ui, None, "Cancel", Kind::Ghost).clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
+                choice
+            });
+            match choice {
+                Some(Choice::Save) => {
+                    app.act(Action::Quit { save: true });
+                    Outcome::Close
+                }
+                Some(Choice::Discard) => {
+                    app.act(Action::Quit { save: false });
+                    Outcome::Close
+                }
+                Some(Choice::Cancel) => Outcome::Close,
+                None if dismissed => Outcome::Close,
+                None => Outcome::Keep,
+            }
+        }
         Modal::Shortcuts => {
             let (_, dismissed) = dialog(ctx, "shortcuts", "Keyboard shortcuts", "", 440.0, |ui| {
                 let p = Palette::of(ui.ctx());
