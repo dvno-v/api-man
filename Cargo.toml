@@ -5,6 +5,7 @@ members = ["crates/core", "crates/app"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.95"
 license = "MIT"
 authors = ["dvno-v"]
 

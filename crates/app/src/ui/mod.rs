@@ -61,6 +61,9 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     if pressed(cmd, Key::O) {
         app.act(Action::OpenCollectionDialog);
     }
+    if pressed(cmd, Key::I) {
+        app.act(Action::ImportPostman);
+    }
     if pressed(cmd, Key::Comma) {
         app.act(Action::Show(ModalKind::Settings));
     }
@@ -302,6 +305,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+Enter", "Run the collection"),
     ("Ctrl+Tab", "Next tab"),
     ("Ctrl+O", "Open a collection"),
+    ("Ctrl+I", "Import a Postman collection"),
     ("Ctrl+,", "Settings"),
     ("F1", "Keyboard shortcuts"),
 ];

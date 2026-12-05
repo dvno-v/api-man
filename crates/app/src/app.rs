@@ -585,11 +585,10 @@ impl App {
         for id in &saved.tabs {
             self.open_request(id);
         }
-        if let Some(ws) = self.ws.as_mut() {
-            if let Some(active) = saved.active.filter(|a| ws.tabs.contains(a)) {
+        if let Some(ws) = self.ws.as_mut()
+            && let Some(active) = saved.active.filter(|a| ws.tabs.contains(a)) {
                 ws.active = Some(active);
             }
-        }
     }
 
     /// Records the open tabs of the current collection in the preferences.

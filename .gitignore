@@ -1,18 +1,11 @@
-node_modules/
-out/
-dist/
-.vite/
-*.log
-.DS_Store
+# Rust
+/target/
 
 # Local, secret-bearing environment files inside collections
 **/environments/*.local.yaml
 
-# TypeScript incremental build info
-*.tsbuildinfo
-
-# Rust
-/target/
+*.log
+.DS_Store
 
 # Claude Code worktrees
 .claude/worktrees/

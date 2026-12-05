@@ -158,7 +158,6 @@ fn environment_menu(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn right_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let _ = p;
     if widgets::icon_button_sized(ui, icon::GEAR_SIX, "Settings", 30.0, false).clicked() {
         app.actions.push(Action::Show(ModalKind::Settings));
     }
@@ -171,6 +170,13 @@ fn right_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     if widgets::icon_button_sized(ui, theme_icon, &format!("Theme: {} (click for {})", app.prefs.theme.label(), next.label()), 30.0, false).clicked() {
         app.prefs.theme = next;
         next.apply(ui.ctx());
+    }
+    if !app.app_state.settings.validate_tls {
+        let r = widgets::icon_button_sized(ui, icon::SHIELD_WARNING, "TLS verification is off: certificates aren't checked. Click to change.", 30.0, false);
+        ui.painter().circle_filled(r.rect.right_top() + egui::vec2(-7.0, 7.0), 3.5, p.amber);
+        if r.clicked() {
+            app.actions.push(Action::Show(ModalKind::Settings));
+        }
     }
     if app.ws.is_some() {
         let (glyph, tip) = match app.prefs.split {

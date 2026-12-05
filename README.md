@@ -2,25 +2,26 @@
 
 A desktop API client that keeps your requests as plain YAML files in a folder you own.
 
-Built as an alternative to Postman: no account, no forced sync, no cloud. Import your existing
-Postman collections, export back to them when you need to hand something to a teammate who hasn't
-switched.
+It does what you use Postman for, with no account, no sync, and no cloud. Import your Postman
+collections, and export back when you need to hand something to a teammate who hasn't switched.
+It is a single native binary written in Rust, with the UI in [egui](https://github.com/emilk/egui).
 
 ## Why files
 
-Every request is one YAML file in a directory tree. That means `git diff` shows what changed in a
-request, code review works on API changes, and merging two people's work is a normal merge instead
-of a sync conflict.
+Every request is one YAML file in a directory tree. `git diff` shows what changed in a request,
+code review works on API changes, and merging two people's work is a normal merge, not a sync
+conflict.
 
 ```
 my-api/
-  collection.yaml          name, shared variables, shared headers, collection auth
+  collection.yaml          name, shared variables, headers, auth, scripts
   users/
+    folder.yaml            optional: folder auth, scripts, docs
     list-users.yaml
     create-user.yaml
   environments/
-    dev.yaml               committed — variable names, non-secret values
-    dev.local.yaml         gitignored — the actual secrets
+    dev.yaml               committed: variable names, non-secret values
+    dev.local.yaml         git-ignored: the secrets
   .gitignore               created for you, excludes *.local.yaml
 ```
 
@@ -38,46 +39,69 @@ headers:
 auth:
   type: bearer
   token: "{{token}}"
-asserts:
-  - res.code === 200
-  - res.json().users.length === 2
 scripts:
   post: |
     pm.test("first user has an id", function () {
       pm.expect(pm.response.json().users[0].id).to.be.ok
     })
     pm.environment.set("firstUserId", pm.response.json().users[0].id)
+asserts:
+  - res.code === 200
+  - res.json().users.length === 2
 ```
 
-Key/value blocks accept a compact map (as above) or a list when you need to disable a row or mark
-it secret. Files are written back in whichever form loses nothing, so diffs stay small.
+Key/value blocks accept a compact map (as above), or a list when you need to disable a row, mark
+it secret, or attach a file. Files are written back in whichever form loses nothing, so diffs stay
+small. The format is the same one the earlier Electron version wrote, so existing collections open
+unchanged.
 
 ## What it does
 
-- **Requests** — all standard methods, query params, headers, JSON/text/XML/form/url-encoded
-  bodies, bearer / basic / API-key auth, per-request or inherited from the collection.
-- **Environments** — `{{variable}}` interpolation with collection → environment → runtime
-  precedence. Secrets are split into a gitignored `*.local.yaml` so a team can share the shape of
-  an environment without its credentials.
-- **Scripting** — pre-request and post-response JavaScript. The `pm.*` API is implemented, so
-  scripts pasted from Postman run unchanged: `pm.test`, `pm.expect`, `pm.response.json()`,
-  `pm.response.to.have.status(200)`, `pm.response.to.be.ok`, `pm.environment.set(...)`.
-- **Assertions** — a declarative `asserts:` list for the common case, one expression per line,
-  evaluated against `res`. No script boilerplate for "is it a 200".
-- **Collection runner** — run a folder or the whole collection in order, sharing one variable
-  scope so a login request can hand a token to everything after it.
-- **Postman import/export** — reads v2.0 and v2.1 collections and environments, writes v2.1 back.
-- **Live reload** — edits from your editor, a `git pull`, or a branch switch appear without a
-  manual refresh.
-- **Interface** — side-by-side or stacked panes, a command palette (`Ctrl/Cmd+K`) for jumping to any
-  request, right-click menus on the tree, light and dark themes following the system by default, and
-  resizable panes (double-click a divider to reset).
+- **Requests**: every standard method; query params; headers; JSON, text, XML, multipart form
+  (with file uploads), URL-encoded, GraphQL, and binary bodies; bearer, basic, and API-key auth.
+  A query string typed into the URL moves into the Params table. Pasting a `curl` command into the
+  URL bar imports it.
+- **Auth inheritance**: a request or folder set to *Inherit* uses the nearest folder's auth, then
+  the collection's. The Auth tab says where it comes from.
+- **Variables**: `{{name}}` works everywhere, coloured by state as you type (defined, missing, or
+  generated), with a hover card showing the value and where it came from. Precedence is
+  collection, then environment, then session. Postman's dynamic variables (`{{$guid}}`,
+  `{{$timestamp}}`, `{{$randomEmail}}`, and the rest) are generated on each send. A strip under
+  the URL bar lists any variable the request uses that isn't defined.
+- **Environments**: switch from the top bar. Mark a value secret with the lock and it is written
+  only to the git-ignored `*.local.yaml`, so a team can share an environment's shape without its
+  credentials.
+- **Scripting**: pre-request and post-response JavaScript at collection, folder, and request
+  level, run outermost first. Postman's `pm.*` API is implemented, so scripts pasted from Postman
+  run unchanged: `pm.test`, `pm.expect` (chai-style), `pm.response.*`, `pm.environment` /
+  `pm.collectionVariables` / `pm.variables`, `pm.request.headers.upsert`, `pm.sendRequest`,
+  `pm.execution.setNextRequest` / `skipRequest`, and a CryptoJS subset for request signing.
+  The Scripts tab has insertable snippets for common tasks. Variables set by scripts live for the
+  session only, so a token from a login response never lands in a committed file.
+- **Assertions**: the Tests tab takes one expression per line, evaluated against `res`, for the
+  common "is it a 200" without script boilerplate.
+- **Responses**: status, timing, size, and redirect chain; pretty-printed and highlighted JSON,
+  XML, and HTML; images shown inline; headers, cookies, test results, script console, and exactly
+  what was sent (copyable as cURL). Large and single-line bodies degrade gracefully instead of
+  freezing the window.
+- **Cookies**: a session cookie jar like a browser's, with a manager to inspect and delete them.
+- **Collection runner**: run a folder or the whole collection, with iterations, a delay, and
+  stop-on-failure. Requests share one variable scope, so a login request can hand a token to
+  everything after it, and scripts can jump with `setNextRequest`.
+- **Code generation**: cURL, JavaScript `fetch`, Python `requests`, HTTPie, and wget.
+- **Postman import and export**: reads v2.0 and v2.1 collections and environments, writes v2.1.
+- **Live reload**: edits from your editor, a `git pull`, or a branch switch appear without a
+  manual refresh. Unsaved edits in open tabs are kept.
+- **Interface**: tabs with unsaved markers, a command palette (`Ctrl+K`) to jump to any request or
+  action, drag a request onto a folder to move it, right-click menus, side-by-side or stacked
+  panes, and light and dark themes that follow the system by default. Open tabs come back when you
+  reopen a collection, and quitting with unsaved edits asks first.
 
 ### Postman compatibility
 
-Import converts folders, requests, scripts, auth, bodies, and variables. Anything that cannot be
-carried across is reported as a warning rather than dropped silently — file-upload body fields and
-binary bodies are the main cases, since the files themselves are not in the export.
+Import converts folders, requests, scripts, auth, bodies, and variables. Anything that can't be
+carried across is listed after the import rather than dropped silently. File-upload fields are the
+main case, since the files themselves aren't in the export.
 
 Export writes a v2.1 collection Postman accepts. Two things are reshaped on the way out because
 v2.1 has nowhere to put them: collection-level headers are folded into each request, and
@@ -85,110 +109,109 @@ declarative `asserts:` become an equivalent `pm.test` script.
 
 ## Running it
 
+Needs Rust 1.95 or newer (egui's minimum).
+
 ```bash
-npm install
-npm run dev          # development, with hot reload
-npm run build        # typecheck + bundle to out/
-npm run dist         # package an installer into release/
+cargo run --release -p api-man      # build and start the app
+cargo build --release -p api-man    # binary at target/release/api-man
 ```
+
+On Linux the native file dialogs use the XDG desktop portal, which most desktops provide.
 
 ### Tests
 
 ```bash
-npm test             # unit tests (no network, no display)
-npm run test:e2e     # end-to-end: launches the built app, drives the real UI
-npm run test:all     # both, with a build in between
+cargo test --workspace
 ```
 
-The end-to-end test starts a stub API and a throwaway collection, launches the packaged app, and
-drives it over the DevTools protocol — opening a request, sending it, and checking the response,
-the assertions, what actually went on the wire, and a folder run. It needs a display. Set
-`APIMAN_E2E_SHOTS=<dir>` to keep a screenshot of each step.
+This runs the core library's tests (YAML round-trips, request building, the HTTP engine against a
+local server, scripting, Postman import/export, code generation) and the app's tests:
+
+- **End-to-end** (`crates/app/src/e2e.rs`): drives the app's actions against a real HTTP server on
+  localhost: create, edit, save, send, a script setting a token, a second request using it through
+  bearer auth, rename-on-save, a two-iteration run, cancel, delete, live reload, and tab restore.
+- **Render** (`crates/app/src/screenshots.rs`): draws every screen, tab, and dialog offscreen
+  through wgpu, in both themes, to catch panics and layout loops. Set
+  `APIMAN_SCREENSHOTS=<dir>` to save each screen as a PNG.
 
 ### Keyboard
 
+`Ctrl` is `Cmd` on macOS.
+
 | | |
 |---|---|
-| `Ctrl/Cmd+K` | Command palette — jump to a request or run an action |
-| `Ctrl/Cmd+Enter` | Send the current request |
-| `Ctrl/Cmd+S` | Save |
-| `Ctrl/Cmd+N` | New request |
-| `Ctrl/Cmd+O` | Open a collection |
-| `Ctrl/Cmd+I` | Import a Postman collection |
-
-## Interface notes
-
-Colours, radii, and sizes are defined once as custom properties at the top of
-`renderer/src/styles.css`. Light is declared on bare `:root` so it is always complete; dark is a
-token swap applied either by `prefers-color-scheme` or by an explicit `data-theme` on the root
-element. Nothing below that block hard-codes a colour, so retheming means editing two blocks.
-
-Pane sizes, split direction, and the theme choice live in `localStorage`, deliberately: they are
-per-machine preferences, not part of the collection, and should never end up in a commit.
-
-Icons are inline SVG in `components/Icon.tsx` rather than a font or a package — an icon font falls
-back to whatever the system has, which is how the theme button once rendered a stray arrow.
+| `Ctrl+K` | Command palette: jump to a request or run any command |
+| `Ctrl+Enter` | Send the request |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / save all |
+| `Ctrl+N` | New request next to the current one |
+| `Ctrl+W` | Close the tab |
+| `Ctrl+L` | Focus the URL |
+| `Ctrl+E` | Environments |
+| `Ctrl+Shift+C` | Generate code for the request |
+| `Ctrl+Shift+Enter` | Run the collection |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+O` | Open a collection |
+| `Ctrl+I` | Import a Postman collection |
+| `Ctrl+,` | Settings |
+| `F1` | All shortcuts |
 
 ## Layout
 
 ```
-src/
-  main/                  Electron main process — everything privileged
-    http/
-      build.ts           request → what goes on the wire (pure, no network)
-      engine.ts          undici, redirects, timeouts, TLS
-      runner.ts          build → pre-script → send → post-script → asserts
-    store/
-      schema.ts          YAML ↔ model (pure)
-      fs-store.ts        the directory tree on disk
-      write-tree.ts      materialise a collection as files
-    postman/             v2.x import and export
-    scripting/           node:vm sandbox and the assertion helper
-    ipc.ts               every renderer call, one channel, always a Result
-  preload/               the only surface the renderer can reach
-  renderer/              React UI
-  shared/                types, the IPC contract, variable interpolation
+crates/
+  core/                  apiman-core: everything except the UI
+    src/
+      model.rs           requests, folders, collections, environments, results
+      template.rs        {{variable}} resolution and dynamic values
+      store/             YAML <-> model, the directory tree on disk
+      http/
+        build.rs         request -> what goes on the wire (pure, no network)
+        engine.rs        reqwest, redirects, timeouts, TLS, decompression, cookies
+        runner.rs        scripts -> build -> send -> scripts -> asserts; collection runs
+      scripting/         QuickJS sandbox and the pm.* API
+      postman/           v2.x import and export
+      codegen.rs         snippets and cURL parsing
+      state.rs           recent collections and settings (~/.config/api-man)
+      watcher.rs         live reload
+  app/                   api-man: the egui desktop app
+    src/
+      app.rs             app state and every action that changes it
+      theme.rs           colours, fonts, sizes: the only place they're defined
+      widgets.rs         buttons, tabs, fields, and other hand-drawn controls
+      code_editor.rs     highlighting editor with line numbers
+      ui/                the screens: top bar, sidebar, request, response, runner, dialogs
 ```
 
-The split is deliberate: anything that decides *what* to send is pure and unit-tested;
-anything that touches a socket or the filesystem is isolated behind it.
+The split is deliberate: anything that decides *what* to send is pure and unit-tested; anything
+that touches a socket or the filesystem is isolated behind it. The UI never blocks: requests and
+runs execute on a background Tokio runtime and report back over a channel.
+
+Per-machine preferences (theme, split direction, open tabs) are stored by the app, never in a
+collection, so they can't end up in a commit.
 
 ## Security notes
 
-- The renderer runs with `contextIsolation` on and no Node access. It renders response bodies from
-  arbitrary servers, so it is treated as untrusted.
-- Scripts run in a `node:vm` context with no `require`, `process`, or filesystem. That is a
-  guardrail against mistakes, **not a sandbox** — `vm` is escapable. The trust model is the same as
-  Postman's or Bruno's: you are running code you or your team wrote. Read the scripts in a
-  third-party collection before running it, as you would any other code.
+- Scripts run in an embedded QuickJS interpreter with no filesystem, process, or network access
+  beyond `pm.sendRequest`, and a time limit. That is a guardrail against mistakes, not a security
+  boundary: as with Postman or Bruno, you're running code you or your team wrote. Read the
+  scripts in a third-party collection before running it.
 - Secrets marked in an environment are written only to `*.local.yaml`, which the generated
   `.gitignore` excludes. Auth values typed directly into a request or the collection land in
-  committed files — point those at a variable instead.
-- Turning off TLS validation in settings is per-app and shows a warning while it is off.
+  committed files, so point those at a variable instead.
+- Turning off TLS verification in Settings applies to the whole app and is flagged while off.
+- `Authorization` is dropped when a redirect crosses to another host.
 
 ## Troubleshooting
 
-**`Electron failed to install correctly`** — npm 12 blocks postinstall scripts by default, so
-Electron never downloads its binary. Allow it:
+**Large responses**: a minified page is often one enormous line, and soft-wrapping or
+highlighting that is what stalls a viewer. Above 300 KB, or when a line runs past 5,000
+characters, the body is shown as plain unwrapped text and the viewer says why. Bodies past 5 MB
+are cut off on screen; scripts and assertions still see the full response, up to 25 MB.
 
-```bash
-npm install-scripts approve electron esbuild
-node node_modules/electron/install.js
-```
+**The tree doesn't update on `git pull`**: recursive file watching is unavailable on some
+filesystems. Use *Reload from disk* in the collection menu or the sidebar's `…` menu.
 
-**Large responses** — a minified page is often one enormous line, and soft-wrapping or
-syntax-highlighting that is what makes an editor stall. Above ~300 KB, or when a line runs past
-5,000 characters, the body is shown as plain unwrapped text and the viewer says why. Bodies past
-5 MB are truncated on screen; the full response is still what assertions and scripts see.
+## Licence
 
-**Compressed responses** — `gzip`, `deflate`, and `br` are decoded before anything else sees the
-body. `undici.request` hands back the raw wire bytes, unlike `fetch`, so this is done explicitly in
-`engine.ts`. Reported size is the decoded size.
-
-**Note on dialogs** — Electron does not implement `window.prompt` (it throws) and `window.confirm`
-blocks the renderer on a native dialog, so naming and delete confirmations use an in-app dialog
-instead. If you add a new one, use `askText` / `askConfirm` from the store rather than the
-`window.*` equivalents.
-
-**The collection tree doesn't update on `git pull`** — recursive file watching is unavailable on
-some filesystems. Use the Refresh button in the sidebar footer.
+MIT. The bundled fonts, Inter and JetBrains Mono, are under the SIL Open Font License; see
+`crates/app/assets/fonts/`.

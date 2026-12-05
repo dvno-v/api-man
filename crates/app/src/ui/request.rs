@@ -379,14 +379,14 @@ fn tabs(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup) {
         }),
         ReqTab::Scripts => scripts_tab(ui, id, draft),
         ReqTab::Tests => {
-            widgets::hint(ui, "One JavaScript expression per line; each must be truthy. For example: pm.response.code === 200, or pm.response.json().id > 0. Use pm.test() in the post-response script for anything longer.");
+            widgets::hint(ui, "One JavaScript expression per line; each must be truthy. res is the response: res.code === 200, res.json().id > 0, res.headers.get(\"Content-Type\").includes(\"json\"). Use pm.test() in the post-response script for anything longer.");
             ui.add_space(8.0);
             let mut text = draft.asserts.join("\n");
             let r = code_editor::show(
                 ui,
                 ("asserts", id),
                 &mut text,
-                EditorOptions { lang: Lang::JavaScript, hint: "pm.response.code === 200", ..Default::default() },
+                EditorOptions { lang: Lang::JavaScript, hint: "res.code === 200", ..Default::default() },
             );
             if r.changed() {
                 draft.asserts = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
