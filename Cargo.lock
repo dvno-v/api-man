@@ -239,6 +239,7 @@ dependencies = [
  "dirs",
  "fastrand",
  "flate2",
+ "getrandom 0.4.3",
  "hmac",
  "indexmap",
  "md-5",

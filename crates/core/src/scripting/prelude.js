@@ -4,7 +4,8 @@
 // The host injects one JSON string as `__AM_CTX` before this runs, and reads
 // everything back through `__am_finish()`, which returns one JSON string.
 // Native hooks (all optional to call): `__am_send_queue(id, json)`,
-// `__am_digest(alg, hex)`, `__am_hmac(alg, keyHex, dataHex)`, `__am_uuid()`.
+// `__am_digest(alg, hex)`, `__am_hmac(alg, keyHex, dataHex)`, `__am_uuid()`,
+// `__am_random_hex(bytes)`.
 (function (global) {
   'use strict';
 
@@ -27,7 +28,17 @@
     timerSeq: 0,
     sends: new Map(),
     sendSeq: 0,
+    consoleChars: 0,
+    consoleDropped: 0,
   };
+
+  // A script logging in a loop for its five seconds made millions of lines,
+  // all kept with the result and laid out by the console view.
+  const CONSOLE_LINES = 5000;
+  const CONSOLE_CHARS = 1000000;
+  const LINE_CHARS = 100000;
+  // pm.sendRequest calls not yet answered. They run one at a time.
+  const SENDS_WAITING = 1000;
 
   function message(err) {
     if (err instanceof Error) return err.message;
@@ -77,7 +88,14 @@
     return function () {
       const parts = [];
       for (let i = 0; i < arguments.length; i++) parts.push(preview(arguments[i]));
-      state.console.push({ level: level, text: parts.join(' ') });
+      let text = parts.join(' ');
+      if (state.console.length >= CONSOLE_LINES || state.consoleChars >= CONSOLE_CHARS) {
+        state.consoleDropped++;
+        return;
+      }
+      if (text.length > LINE_CHARS) text = text.slice(0, LINE_CHARS) + '… (' + (text.length - LINE_CHARS) + ' more characters)';
+      state.consoleChars += text.length;
+      state.console.push({ level: level, text: text });
     };
   }
 
@@ -383,7 +401,8 @@
       HmacSHA384: hmac('sha384'),
       HmacSHA512: hmac('sha512'),
       enc: { Hex: Hex, Utf8: Utf8, Latin1: Latin1, Base64: Base64, Base64url: Base64url },
-      lib: { WordArray: { create: create, random: (n) => create(Array.from({ length: Math.ceil(n / 4) }, () => (Math.random() * 0x100000000) | 0), n) } },
+      // Keys and nonces come from here, so from the OS's secure source, not Math.random.
+      lib: { WordArray: { create: create, random: (n) => Hex.parse(global.__am_random_hex(Number(n))) } },
     };
   })();
 
@@ -879,31 +898,119 @@
     return api;
   }
 
-  function urlObject(raw, query) {
-    const text = String(raw || '');
-    const qs = query && query.length
-      ? query.map((q) => q[0] + (q[1] === undefined ? '' : '=' + q[1])).join('&')
-      : '';
-    const full = qs ? text + (text.indexOf('?') >= 0 ? '&' : '?') + qs : text;
-    const m = /^(?:([a-z][a-z0-9+.-]*):\/\/)?([^/?#]*)([^?#]*)(?:\?([^#]*))?/i.exec(full) || [];
-    const queryPairs = (m[4] || '').split('&').filter(Boolean).map((p) => {
+  function splitQuery(qs) {
+    return qs.split('&').filter(Boolean).map((p) => {
       const eq = p.indexOf('=');
-      return eq < 0 ? [p, ''] : [p.slice(0, eq), p.slice(eq + 1)];
+      return eq < 0 ? { key: p, value: null } : { key: p.slice(0, eq), value: p.slice(eq + 1) };
     });
-    return {
-      raw: full,
-      protocol: m[1] || '',
-      host: (m[2] || '').split(':')[0].split('.').filter(Boolean),
-      port: (m[2] || '').indexOf(':') >= 0 ? m[2].split(':')[1] : '',
-      path: (m[3] || '').split('/').filter(Boolean),
-      query: headerList(queryPairs),
-      toString: () => full,
-      toJSON: () => full,
-      getHost: () => (m[2] || '').split(':')[0],
-      getPath: () => m[3] || '/',
-      getQueryString: () => m[4] || '',
-      getRaw: () => full,
+  }
+
+  function queryPairOf(param, value) {
+    if (typeof param === 'string' && value !== undefined) return { key: param, value: value === null ? null : String(value) };
+    if (typeof param === 'string') return splitQuery(param)[0] || { key: '', value: null };
+    if (param && typeof param === 'object') return { key: String(param.key), value: param.value == null ? null : String(param.value) };
+    throw new TypeError('A query parameter needs a key');
+  }
+
+  /**
+   * A URL as Postman's Url object. Its query can be changed through `query`,
+   * `addQueryParams`, and `removeQueryParams`, and the whole URL through
+   * `update`; `toString()` always reflects the changes. `params` are rows
+   * from the request's Params table, appended to the URL's own query.
+   */
+  function urlObject(raw, params) {
+    let base = '';
+    let hash = '';
+    let list = [];
+    function set(text) {
+      text = String(text || '');
+      const at = text.indexOf('#');
+      hash = at < 0 ? '' : text.slice(at);
+      if (at >= 0) text = text.slice(0, at);
+      const cut = text.indexOf('?');
+      base = cut < 0 ? text : text.slice(0, cut);
+      list = cut < 0 ? [] : splitQuery(text.slice(cut + 1));
+    }
+    set(raw);
+    for (const p of params || []) list.push({ key: p[0], value: p[1] === undefined ? null : p[1] });
+
+    const queryString = () => list.map((q) => (q.value === null ? q.key : q.key + '=' + q.value)).join('&');
+    const full = () => {
+      const qs = queryString();
+      return base + (qs ? '?' + qs : '') + hash;
     };
+    const parts = () => /^(?:([a-z][a-z0-9+.-]*):\/\/)?([^/?#]*)([^?#]*)/i.exec(base) || [];
+    const matching = (key) => list.filter((q) => q.key === key);
+    const removeKeys = (keys) => {
+      list = list.filter((q) => keys.indexOf(q.key) < 0);
+    };
+
+    const query = {
+      get: (key) => {
+        const hit = matching(String(key))[0];
+        return hit ? hit.value : undefined;
+      },
+      has: (key) => matching(String(key)).length > 0,
+      all: () => list.map((q) => ({ key: q.key, value: q.value })),
+      count: () => list.length,
+      each: (fn) => list.forEach((q) => fn({ key: q.key, value: q.value })),
+      map: (fn) => list.map((q) => fn({ key: q.key, value: q.value })),
+      filter: (fn) => list.filter((q) => fn({ key: q.key, value: q.value })).map((q) => ({ key: q.key, value: q.value })),
+      toObject: () => {
+        const out = {};
+        for (const q of list) out[q.key] = q.value;
+        return out;
+      },
+      add: (param, value) => {
+        list.push(queryPairOf(param, value));
+      },
+      upsert: (param, value) => {
+        const q = queryPairOf(param, value);
+        const hits = matching(q.key);
+        if (hits.length) {
+          hits[0].value = q.value;
+          for (let i = 1; i < hits.length; i++) list.splice(list.indexOf(hits[i]), 1);
+        } else {
+          list.push(q);
+        }
+      },
+      remove: (param) => removeKeys([typeof param === 'object' && param ? String(param.key) : String(param)]),
+      clear: () => {
+        list = [];
+      },
+      toString: queryString,
+      toJSON: () => list.map((q) => ({ key: q.key, value: q.value })),
+    };
+    query.append = query.add;
+    query.delete = query.remove;
+    Object.defineProperty(query, 'members', { get: () => query.all() });
+
+    const url = {
+      query: query,
+      update: (text) => set(text),
+      addQueryParams: (params) => {
+        if (typeof params === 'string') list.push(...splitQuery(params));
+        else for (const p of [].concat(params || [])) list.push(queryPairOf(p));
+      },
+      removeQueryParams: (params) => {
+        const keys = typeof params === 'string' ? [params] : [].concat(params || []).map((p) => (typeof p === 'object' && p ? String(p.key) : String(p)));
+        removeKeys(keys);
+      },
+      toString: full,
+      toJSON: full,
+      getHost: () => (parts()[2] || '').split(':')[0],
+      getPath: () => parts()[3] || '/',
+      getQueryString: queryString,
+      getRaw: full,
+    };
+    Object.defineProperties(url, {
+      raw: { get: full, enumerable: true },
+      protocol: { get: () => parts()[1] || '', enumerable: true },
+      host: { get: () => (parts()[2] || '').split(':')[0].split('.').filter(Boolean), enumerable: true },
+      port: { get: () => ((parts()[2] || '').indexOf(':') >= 0 ? parts()[2].split(':')[1] : ''), enumerable: true },
+      path: { get: () => (parts()[3] || '').split('/').filter(Boolean), enumerable: true },
+    });
+    return url;
   }
 
   // ---------------------------------------------------------------- request
@@ -913,16 +1020,25 @@
       const r = CTX.request;
       const headers = headerList(r.headers, (op) => state.headerOps.push(op));
       const bodyMode = { json: 'raw', text: 'raw', xml: 'raw', form: 'formdata', urlencoded: 'urlencoded', graphql: 'graphql', binary: 'file' }[r.body.type];
-      const body = bodyMode === undefined ? undefined : {
+      const body = {
         mode: bodyMode,
         raw: r.body.text,
         urlencoded: r.body.fields.map((f) => ({ key: f[0], value: f[1] })),
         formdata: r.body.fields.map((f) => ({ key: f[0], value: f[1] })),
         graphql: bodyMode === 'graphql' ? { query: r.body.text, variables: r.body.variables } : undefined,
-        toString: () => r.body.text,
-        isEmpty: () => !r.body.text && r.body.fields.length === 0,
+        update: function (next) {
+          if (typeof next === 'string') this.raw = next;
+          else if (next && typeof next === 'object' && next.raw !== undefined) this.raw = typeof next.raw === 'string' ? next.raw : JSON.stringify(next.raw);
+          else throw new TypeError('pm.request.body.update takes the new raw text, or { mode: "raw", raw }');
+        },
+        toString: function () {
+          return String(this.raw);
+        },
+        isEmpty: function () {
+          return !this.raw && r.body.fields.length === 0;
+        },
       };
-      return {
+      const request = {
         id: r.id,
         name: r.name,
         method: r.method,
@@ -930,8 +1046,12 @@
         headers: headers,
         body: body,
         auth: { type: r.auth },
-        toJSON: () => ({ method: r.method, url: urlObject(r.url, r.params).toString(), header: headers.all() }),
+        addQueryParams: (params) => request.url.addQueryParams(params),
+        removeQueryParams: (params) => request.url.removeQueryParams(params),
+        toJSON: () => ({ method: request.method, url: String(request.url), header: headers.all() }),
       };
+      Object.defineProperty(request, '__am_initial', { value: { method: r.method, url: String(request.url), raw: r.body.text } });
+      return request;
     }
     if (CTX.sent) {
       const s = CTX.sent;
@@ -1219,6 +1339,10 @@
         deliver(e, null);
         return;
       }
+      if (state.sends.size >= SENDS_WAITING) {
+        deliver(new Error('pm.sendRequest: ' + SENDS_WAITING + ' requests are already waiting to be sent; wait for some to finish first'), null);
+        return;
+      }
       const id = ++state.sendSeq;
       state.sends.set(id, deliver);
       global.__am_send_queue(id, JSON.stringify(normalized));
@@ -1234,7 +1358,10 @@
   // Each timer is due at a real time; the host sleeps until the earliest
   // one (see __am_next_timer). Equal times run in the order they were set.
   function addTimer(fn, ms, args, every) {
-    const delay = Math.max(0, Number(ms) || 0);
+    let delay = Math.max(0, Number(ms) || 0);
+    // As in Node (and so Postman): a delay past 2**31-1 ms, Infinity
+    // included, can't be kept and becomes 1 ms.
+    if (delay > 2147483647) delay = 1;
     const id = ++state.timerSeq;
     state.timers.push({ id: id, seq: id, due: Date.now() + delay, delay: delay, every: every, fn: fn, args: args });
     return id;
@@ -1445,6 +1572,31 @@
     }
     const vars = [];
     for (const [k, v] of state.vars) vars.push([k, v]);
+    // What a pre-request script changed of pm.request besides headers.
+    let edits = null;
+    const req = pm.request;
+    const initial = req && req.__am_initial;
+    if (IS_PRE && initial) {
+      const changed = {};
+      const method = String(req.method).toUpperCase();
+      if (method !== initial.method) changed.method = method;
+      const url = String(req.url);
+      if (url !== initial.url) changed.url = url;
+      const raw = req.body && typeof req.body === 'object' ? req.body.raw : undefined;
+      if (raw !== undefined && raw !== null && String(raw) !== initial.raw) changed.body = String(raw);
+      if (Object.keys(changed).length) edits = changed;
+    }
+    if (state.consoleDropped > 0) {
+      state.console.push({
+        level: 'warn',
+        text: '… ' + state.consoleDropped + ' more console lines not kept (a script keeps up to ' + CONSOLE_LINES + ' lines or ' + CONSOLE_CHARS / 1000000 + ' MB)',
+      });
+      state.consoleDropped = 0;
+    }
+    // Half a UTF-16 pair (an emoji sliced in two) has no UTF-8 form: the
+    // host couldn't read the outcome and lost all of it. U+FFFD instead.
+    const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+    const wellFormed = (key, value) => (typeof value === 'string' ? value.replace(LONE, '\uFFFD') : value);
     return JSON.stringify({
       tests: state.tests,
       console: state.console,
@@ -1453,6 +1605,7 @@
       next: state.next,
       skip: state.skip,
       error: state.error,
-    });
+      edits: edits,
+    }, wellFormed);
   });
 })(globalThis);

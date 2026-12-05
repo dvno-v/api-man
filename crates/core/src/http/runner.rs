@@ -74,9 +74,13 @@ async fn until_set(flag: &AtomicBool) {
     }
 }
 
-/// Runs a script on the blocking pool with a `pm.sendRequest` hook wired to
-/// the real engine. Aborting the caller stops the script, a send it has in
-/// flight, and any it would start.
+/// Runs a script on a thread of its own with a `pm.sendRequest` hook wired
+/// to the real engine. Aborting the caller stops the script, a send it has
+/// in flight, and any it would start.
+///
+/// Its own thread, not tokio's blocking pool, because a script stuck inside
+/// a built-in can't be stopped: it is left behind (see
+/// [`scripting::STUCK_AFTER`]), and the pool would wait for it at exit.
 async fn run_script<F>(engine: &Engine, settings: &RequestSettings, call: F) -> ScriptOutcome
 where
     F: FnOnce(scripting::SendHook<'_>) -> ScriptOutcome + Send + 'static,
@@ -86,7 +90,10 @@ where
     let handle = tokio::runtime::Handle::current();
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(Arc::clone(&cancel));
-    let joined = tokio::task::spawn_blocking(move || {
+    let heartbeat = scripting::Heartbeat::default();
+    let beat = heartbeat.clone();
+    let (done, mut outcome) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().name("api-man script".into()).stack_size(2 << 20).spawn(move || {
         let watch = Arc::clone(&cancel);
         let hook = move |mut sent: SentRequest| -> Result<crate::model::HttpResponse, String> {
             if watch.load(Ordering::Relaxed) {
@@ -99,10 +106,29 @@ where
                 }
             })
         };
-        scripting::with_cancel(cancel, || call(&hook))
-    })
-    .await;
-    joined.unwrap_or_else(|err| ScriptOutcome { error: Some(format!("the script engine crashed: {err}")), ..ScriptOutcome::default() })
+        let _ = done.send(scripting::with_cancel(cancel, || scripting::with_heartbeat(beat, || call(&hook))));
+    });
+    if let Err(err) = thread {
+        return ScriptOutcome { error: Some(format!("Could not start the script: {err}")), ..ScriptOutcome::default() };
+    }
+    loop {
+        tokio::select! {
+            result = &mut outcome => {
+                return result.unwrap_or_else(|_| ScriptOutcome { error: Some("The script engine crashed".into()), ..ScriptOutcome::default() });
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if heartbeat.silent_for() > scripting::STUCK_AFTER {
+                    return ScriptOutcome {
+                        error: Some(format!(
+                            "Script stopped responding for over {} s, stuck inside a built-in function that can't be interrupted (join or indexOf on a huge array-like, say), so it was abandoned. It may keep a CPU core busy until api-man is restarted.",
+                            scripting::STUCK_AFTER.as_secs()
+                        )),
+                        ..ScriptOutcome::default()
+                    };
+                }
+            }
+        }
+    }
 }
 
 fn apply_header_ops(sent: &mut SentRequest, ops: &[HeaderOp], scopes: &VariableScopes) {
@@ -132,9 +158,12 @@ pub async fn run_request(
     };
     let mut next = None;
     let mut header_ops = Vec::new();
+    // The request as pre-request scripts left it (pm.request.url = ...).
+    let mut edited: Option<RequestNode> = None;
 
     for stage in stages(request, collection, true) {
-        let (code, snapshot, req, info) = (stage.code.clone(), scopes.clone(), request.clone(), info.clone());
+        let req = edited.clone().unwrap_or_else(|| request.clone());
+        let (code, snapshot, info) = (stage.code.clone(), scopes.clone(), info.clone());
         let outcome = run_script(engine, settings, move |hook| {
             scripting::run_pre_request(&code, &snapshot, &req, &info, Some(hook))
         })
@@ -150,12 +179,19 @@ pub async fn run_request(
             result.error = Some(failure_message(&stage.label, "Pre-request", error));
             return RequestOutcome { result, next };
         }
+        if !outcome.request_edits.is_empty()
+            && let Some(complaint) = outcome.request_edits.apply(edited.get_or_insert_with(|| request.clone()))
+        {
+            result.error = Some(failure_message(&stage.label, "Pre-request", &complaint));
+            return RequestOutcome { result, next };
+        }
         if outcome.skip_request {
             result.skipped = true;
             return RequestOutcome { result, next };
         }
     }
 
+    let request = edited.as_ref().unwrap_or(request);
     let options = BuildOptions { allowed_files: settings.allowed_files.clone(), ..BuildOptions::random() };
     let mut sent = match build_request(request, collection, &scopes.flatten(), &options) {
         Ok(sent) => sent,
@@ -530,6 +566,74 @@ mod tests {
         assert!(at_abort >= 1, "the script was sending");
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         assert_eq!(hits.load(Ordering::SeqCst), at_abort, "no requests after the abort");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pre_request_script_can_change_the_url_method_and_body() {
+        let server = TestServer::start();
+        let mut r = request("edit", &server.url("/json"));
+        r.params = vec![KeyValue::new("drop", "me")];
+        r.scripts.pre = format!(
+            "pm.request.url = '{}?n={{{{n}}}}'; pm.request.method = 'POST'; pm.request.body.update('hello {{{{n}}}}');",
+            server.url("/echo")
+        );
+        let c = collection_of(&[r.clone()]);
+        let mut scopes = VariableScopes::default();
+        scopes.runtime.insert("n".into(), "7".into());
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        assert!(out.result.error.is_none(), "{:?}", out.result.error);
+        let echo: serde_json::Value = serde_json::from_slice(&out.result.response.unwrap().body).unwrap();
+        assert_eq!(echo["method"], "POST");
+        assert_eq!(echo["url"], "/echo?n=7", "variables resolved, Params folded away");
+        assert_eq!(echo["body"], "hello 7");
+
+        r.scripts.pre = "pm.request.method = 'BREW'".into();
+        let c = collection_of(&[r.clone()]);
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        assert!(out.result.error.unwrap().contains("BREW"));
+    }
+
+    /// QuickJS's join never polls for interrupts, so the timeout can't stop
+    /// this. It's abandoned instead, and doesn't hold up quitting.
+    #[test]
+    fn a_script_stuck_in_a_built_in_is_abandoned_and_quitting_still_works() {
+        let server = TestServer::start();
+        let mut r = request("stuck", &server.url("/json"));
+        r.scripts.pre = "Array.prototype.join.call({ length: 2 ** 53 - 1 }, '')".into();
+        let c = collection_of(&[r.clone()]);
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let started = std::time::Instant::now();
+        let out = rt.block_on(async {
+            let mut scopes = VariableScopes::default();
+            run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await
+        });
+        let waited = started.elapsed();
+        assert!(waited >= scripting::STUCK_AFTER && waited < scripting::STUCK_AFTER + std::time::Duration::from_secs(2), "{waited:?}");
+        assert!(out.result.error.as_deref().unwrap_or_default().contains("stopped responding"), "{:?}", out.result.error);
+        assert!(out.result.response.is_none(), "not sent");
+        let started = std::time::Instant::now();
+        drop(rt);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "the runtime didn't wait for it");
+    }
+
+    /// Slow is not stuck: a script away on a send for longer than
+    /// STUCK_AFTER, with timers and JavaScript around it, still finishes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_script_is_not_mistaken_for_a_stuck_one() {
+        let (base, _) = counting_server(scripting::STUCK_AFTER + std::time::Duration::from_secs(1));
+        let mut r = request("slow", &format!("{base}/main"));
+        r.scripts.pre = format!(
+            "await new Promise((ok) => setTimeout(ok, 500));
+             let n = 0; const until = Date.now() + 500; while (Date.now() < until) n++;
+             await new Promise((ok) => pm.sendRequest('{base}/side', () => ok()));
+             pm.variables.set('done', 'yes');
+             pm.execution.skipRequest();"
+        );
+        let c = collection_of(&[r.clone()]);
+        let mut scopes = VariableScopes::default();
+        let settings = RequestSettings { timeout_ms: 30_000, ..RequestSettings::default() };
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &settings, info()).await;
+        assert_eq!(scopes.runtime.get("done").map(String::as_str), Some("yes"), "{:?}", out.result.error);
     }
 
     #[tokio::test(flavor = "multi_thread")]

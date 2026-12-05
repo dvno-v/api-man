@@ -435,8 +435,27 @@ pub enum Msg {
 /// How long a failed autosave waits before trying again.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
 
+/// The network runtime. Dropping it doesn't wait for work still going (a
+/// slow send, a large body being decoded): quitting is immediate.
+pub struct Background(Option<tokio::runtime::Runtime>);
+
+impl std::ops::Deref for Background {
+    type Target = tokio::runtime::Runtime;
+    fn deref(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("the runtime lives as long as the app")
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 pub struct App {
-    pub rt: tokio::runtime::Runtime,
+    pub rt: Background,
     pub engine: Engine,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
@@ -504,6 +523,7 @@ impl App {
             .thread_name("apiman-net")
             .enable_all()
             .build()
+            .map(|rt| Background(Some(rt)))
             .expect("start the network runtime");
         let (tx, rx) = std::sync::mpsc::channel();
         let app_state = state_path.as_deref().map(AppState::load_from).unwrap_or_default();

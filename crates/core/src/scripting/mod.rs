@@ -19,7 +19,7 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -40,8 +40,56 @@ pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// nobody clears must still end.
 pub const MAX_TIMER_WAIT: Duration = Duration::from_secs(60);
 
+/// A script that shows no sign of life for this long is stuck inside a
+/// built-in QuickJS can't interrupt (`Array.prototype.join` on an array-like
+/// of length 2**53-1 loops for ever without polling). No single call can
+/// legitimately take longer than a script's whole allowance.
+pub const STUCK_AFTER: Duration = Duration::from_secs(SCRIPT_TIMEOUT.as_secs() + 2);
+
 thread_local! {
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static HEARTBEAT: RefCell<Option<Heartbeat>> = const { RefCell::new(None) };
+}
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// A script's sign of life: beats while JavaScript runs, waits on a timer,
+/// or is away on a `pm.sendRequest`. A caller watching it from another
+/// thread can tell a slow script from a stuck one ([`STUCK_AFTER`]).
+#[derive(Clone, Debug)]
+pub struct Heartbeat(Arc<AtomicU64>);
+
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Heartbeat(Arc::new(AtomicU64::new(now_ms())))
+    }
+}
+
+impl Heartbeat {
+    fn beat(&self) {
+        self.0.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Away on a send, whose own timeout bounds it.
+    fn away(&self) {
+        self.0.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// How long since the last beat.
+    pub fn silent_for(&self) -> Duration {
+        Duration::from_millis(now_ms().saturating_sub(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+/// Runs `f`, during which scripts on this thread beat `heartbeat`.
+pub fn with_heartbeat<R>(heartbeat: Heartbeat, f: impl FnOnce() -> R) -> R {
+    HEARTBEAT.with(|h| *h.borrow_mut() = Some(heartbeat));
+    let out = f();
+    HEARTBEAT.with(|h| *h.borrow_mut() = None);
+    out
 }
 
 /// Runs `f`, during which any script on this thread stops as soon as
@@ -73,6 +121,45 @@ pub type SendHook<'a> = &'a (dyn Fn(SentRequest) -> Result<HttpResponse, String>
 pub enum HeaderOp {
     Upsert { name: String, value: String },
     Remove { name: String },
+}
+
+/// Changes a pre-request script made to `pm.request`: its method, URL
+/// (assigned, `update`d, or through its query), and raw body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct RequestEdits {
+    pub method: Option<String>,
+    pub url: Option<String>,
+    pub body: Option<String>,
+}
+
+impl RequestEdits {
+    pub fn is_empty(&self) -> bool {
+        self.method.is_none() && self.url.is_none() && self.body.is_none()
+    }
+
+    /// Applies the edits to the request about to be built. A new URL holds
+    /// the whole query, so the Params rows are folded into it. Returns a
+    /// complaint for an edit that can't be applied.
+    pub fn apply(&self, request: &mut RequestNode) -> Option<String> {
+        if let Some(url) = &self.url {
+            request.url = url.clone();
+            request.params.clear();
+        }
+        if let Some(text) = &self.body {
+            if request.body.kind == crate::model::BodyType::None {
+                request.body.kind = crate::model::BodyType::Text;
+            }
+            request.body.text = text.clone();
+        }
+        let method = self.method.as_deref()?;
+        match crate::model::HttpMethod::parse(method) {
+            Some(m) => {
+                request.method = m;
+                None
+            }
+            None => Some(format!("pm.request.method = \u{201c}{method}\u{201d} isn't a method api-man can send")),
+        }
+    }
 }
 
 /// Runner flow control from `pm.execution.setNextRequest` / `postman.setNextRequest`.
@@ -107,6 +194,9 @@ pub struct ScriptOutcome {
     pub next_request: Option<NextRequest>,
     /// Pre-request only: `pm.execution.skipRequest()` was called.
     pub skip_request: bool,
+    /// Pre-request only: what the script changed of `pm.request` besides
+    /// headers. See [`RequestEdits::apply`].
+    pub request_edits: RequestEdits,
     /// Set only when the script itself threw (or timed out).
     pub error: Option<String>,
 }
@@ -273,9 +363,16 @@ struct Budget {
     timers_ran_out: Cell<bool>,
     cancel: Option<Arc<AtomicBool>>,
     cancelled: Cell<bool>,
+    heartbeat: Option<Heartbeat>,
 }
 
 impl Budget {
+    fn beat(&self) {
+        if let Some(h) = &self.heartbeat {
+            h.beat();
+        }
+    }
+
     fn extend(&self, by: Duration) {
         self.deadline.set(self.deadline.get() + by);
     }
@@ -291,6 +388,7 @@ impl Budget {
     /// Out of time or cancelled. Checked between callbacks too: a stream of
     /// short timer callbacks may never trip the interrupt handler.
     fn stopped(&self) -> bool {
+        self.beat();
         if Instant::now() >= self.deadline.get() {
             self.timed_out.set(true);
         }
@@ -300,12 +398,13 @@ impl Budget {
     /// Sleeps up to `wait` for a timer, in short slices so cancelling is
     /// prompt. The time is added back to the budget. False: stop the script.
     fn sleep_for_timer(&self, wait: Duration) -> bool {
-        if self.waited.get() + wait > MAX_TIMER_WAIT {
+        if self.waited.get().checked_add(wait).is_none_or(|total| total > MAX_TIMER_WAIT) {
             self.timers_ran_out.set(true);
             return false;
         }
         let until = Instant::now() + wait;
         while Instant::now() < until {
+            self.beat();
             if self.cancelled() {
                 return false;
             }
@@ -327,6 +426,8 @@ struct Finish {
     next: Option<FinishNext>,
     skip: bool,
     error: Option<String>,
+    #[serde(default)]
+    edits: Option<RequestEdits>,
 }
 
 #[derive(Deserialize)]
@@ -398,9 +499,11 @@ fn execute_inner(
         timers_ran_out: Cell::new(false),
         cancel: CANCEL.with(|c| c.borrow().clone()),
         cancelled: Cell::new(false),
+        heartbeat: HEARTBEAT.with(|h| h.borrow().clone()),
     });
     let watch = Rc::clone(&budget);
     runtime.set_interrupt_handler(Some(Box::new(move || {
+        watch.beat();
         if watch.cancelled() {
             return true;
         }
@@ -508,7 +611,11 @@ fn drive(
                     return;
                 }
                 let started = Instant::now();
+                if let Some(h) = &budget.heartbeat {
+                    h.away();
+                }
                 let result = perform_send(send, &spec);
+                budget.beat();
                 budget.extend(started.elapsed());
                 if let Err(err) = done.call::<_, ()>((id, result)) {
                     let text = exception_text(ctx, err);
@@ -527,7 +634,8 @@ fn drive(
         if wait < 0.0 {
             return;
         }
-        if wait > 0.0 && !budget.sleep_for_timer(Duration::from_secs_f64(wait / 1000.0)) {
+        let wait = Duration::try_from_secs_f64(wait / 1000.0).unwrap_or(Duration::MAX);
+        if !wait.is_zero() && !budget.sleep_for_timer(wait) {
             return;
         }
         let Ok(run_timer) = globals.get::<_, Function>("__am_run_timer") else { return };
@@ -613,6 +721,7 @@ fn into_outcome(finish: Finish, host_error: Option<String>) -> ScriptOutcome {
         header_ops,
         next_request,
         skip_request: finish.skip,
+        request_edits: finish.edits.unwrap_or_default(),
         error: host_error.or(finish.error),
     }
 }

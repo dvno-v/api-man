@@ -860,3 +860,99 @@ fn an_earlier_unset_hides_the_name_from_every_scope() {
     assert_eq!(s.get("token"), Some("again"));
     assert!(s.hidden.is_empty());
 }
+
+/// Half a UTF-16 pair (from slicing an emoji, say) can't be UTF-8. It used
+/// to fail reading the outcome back, losing every test and variable.
+#[test]
+fn a_lone_surrogate_costs_one_character_not_the_outcome() {
+    let out = post(
+        "const half = '😀'.slice(0, 1);
+         pm.test('passes', () => {});
+         pm.test('fails ' + half, () => { throw new Error('no ' + half); });
+         pm.environment.set('kept', 'yes');
+         pm.environment.set('half', 'a' + half + 'b');
+         console.log('log', half, '\\udc00');",
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.tests.len(), 2);
+    assert_eq!(out.tests[1].name, "fails \u{fffd}");
+    assert_eq!(out.tests[1].error.as_deref(), Some("no \u{fffd}"));
+    assert_eq!(var(&out, "kept").as_deref(), Some("yes"));
+    assert_eq!(var(&out, "half").as_deref(), Some("a\u{fffd}b"));
+    assert_eq!(out.console[0].text, "log \u{fffd} \u{fffd}");
+    // Whole pairs are untouched.
+    assert_eq!(var(&post("pm.environment.set('e', '😀\\ud83d\\ude00')"), "e").as_deref(), Some("😀😀"));
+}
+
+#[test]
+fn a_timer_too_long_to_keep_runs_almost_at_once() {
+    for delay in ["Infinity", "2 ** 31", "1e300"] {
+        let out = post(&format!("setTimeout(() => pm.environment.set('ran', 'yes'), {delay})"));
+        assert!(out.error.is_none(), "{delay}: {:?}", out.error);
+        assert_eq!(var(&out, "ran").as_deref(), Some("yes"), "{delay}");
+    }
+}
+
+#[test]
+fn console_output_is_capped() {
+    let started = std::time::Instant::now();
+    let out = post("for (let i = 0; i < 200000; i++) console.log('line ' + i); console.log('x'.repeat(300000));");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.console.len(), 5001);
+    assert_eq!(out.console[4999].text, "line 4999");
+    assert!(out.console[5000].text.starts_with("… 195001 more console lines not kept"), "{}", out.console[5000].text);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    let out = post("console.log('x'.repeat(300000))");
+    assert!(out.console[0].text.ends_with("… (200000 more characters)"));
+}
+
+#[test]
+fn only_so_many_sends_wait_at_once() {
+    let hook = |_: SentRequest| -> Result<HttpResponse, String> { Ok(response()) };
+    let out = run_post_response(
+        "let refused = 0, sent = 0;
+         for (let i = 0; i < 1500; i++) pm.sendRequest('https://x.test', (err) => { if (err) refused++; else sent++; });
+         setTimeout(() => { pm.environment.set('sent', String(sent)); pm.environment.set('refused', String(refused)); }, 0);",
+        &[],
+        &scopes(),
+        &sent(),
+        &response(),
+        &info(),
+        Some(&hook),
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(var(&out, "sent").as_deref(), Some("1000"));
+    assert_eq!(var(&out, "refused").as_deref(), Some("500"));
+}
+
+#[test]
+fn edits_to_pm_request_come_back() {
+    // request(): POST {{baseUrl}}/users with params limit=2, a JSON body.
+    let untouched = pre("pm.request.url.toString(); pm.request.headers.add({ key: 'X', value: '1' })");
+    assert!(untouched.request_edits.is_empty(), "{:?}", untouched.request_edits);
+
+    let out = pre("pm.request.url.query.add({ key: 'page', value: '3' }); pm.request.url.query.remove('limit'); pm.request.method = 'put'; pm.request.body.raw = '{\"b\":2}'");
+    assert_eq!(out.request_edits.url.as_deref(), Some("{{baseUrl}}/users?page=3"));
+    assert_eq!(out.request_edits.method.as_deref(), Some("PUT"));
+    assert_eq!(out.request_edits.body.as_deref(), Some("{\"b\":2}"));
+
+    let out = pre("pm.request.url = 'https://other.test/x?a=1'; pm.request.body.update({ mode: 'raw', raw: { c: 3 } })");
+    assert_eq!(out.request_edits.url.as_deref(), Some("https://other.test/x?a=1"));
+    assert_eq!(out.request_edits.body.as_deref(), Some("{\"c\":3}"));
+
+    let out = pre("pm.request.url.update('https://a.test/p#frag'); pm.request.addQueryParams('x=1&y'); console.log(pm.request.url.getHost(), pm.request.url.getPath(), pm.request.url.query.get('x'))");
+    assert_eq!(out.request_edits.url.as_deref(), Some("https://a.test/p?x=1&y#frag"));
+    assert_eq!(out.console[0].text, "a.test /p 1");
+}
+
+#[test]
+fn word_array_random_is_the_size_asked_and_varies() {
+    let out = pre(
+        "const a = CryptoJS.lib.WordArray.random(16), b = CryptoJS.lib.WordArray.random(16);
+         console.log(a.sigBytes, a.toString().length, a.toString() === b.toString(), CryptoJS.lib.WordArray.random(3).toString().length);
+         try { CryptoJS.lib.WordArray.random(1e9) } catch (e) { console.log('refused') }",
+    );
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.console[0].text, "16 32 false 6");
+    assert_eq!(out.console[1].text, "refused");
+}

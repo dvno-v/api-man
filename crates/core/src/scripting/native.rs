@@ -34,6 +34,21 @@ pub(super) fn install(ctx: &Ctx<'_>, queue: Rc<RefCell<Vec<(u32, String)>>>) -> 
 
     globals.set("__am_uuid", Function::new(ctx.clone(), || uuid::Uuid::new_v4().to_string())?)?;
 
+    // Secure random bytes as hex, for keys and nonces (CryptoJS's
+    // WordArray.random). Capped: this allocation is outside the JS heap limit.
+    globals.set(
+        "__am_random_hex",
+        Function::new(ctx.clone(), |n: f64| -> rquickjs::Result<String> {
+            let n = if n.is_finite() && n > 0.0 { n.ceil() as usize } else { 0 };
+            if n > 1 << 20 {
+                return Err(rquickjs::Error::new_from_js_message("number", "bytes", "WordArray.random makes at most 1 MiB"));
+            }
+            let mut bytes = vec![0u8; n];
+            getrandom::fill(&mut bytes).map_err(|e| rquickjs::Error::new_from_js_message("os", "random bytes", e.to_string()))?;
+            Ok(to_hex(&bytes))
+        })?,
+    )?;
+
     Ok(())
 }
 

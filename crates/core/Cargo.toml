@@ -21,6 +21,8 @@ url = "2"
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fastrand = "2"
+# Already built for uuid; used directly for CryptoJS's WordArray.random.
+getrandom = "0.4"
 thiserror = "2"
 notify = "9"
 dirs = "7"

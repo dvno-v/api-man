@@ -78,7 +78,8 @@ unchanged.
 - **Scripting**: pre-request and post-response JavaScript at collection, folder, and request
   level, run outermost first. Postman's `pm.*` API is implemented, so scripts pasted from Postman
   run unchanged: `pm.test`, `pm.expect` (chai-style), `pm.response.*`, `pm.environment` /
-  `pm.collectionVariables` / `pm.variables`, `pm.request.headers.upsert`, `pm.sendRequest`,
+  `pm.collectionVariables` / `pm.variables`, `pm.request` (headers, URL and query, method, raw
+  body), `pm.sendRequest`,
   `pm.execution.setNextRequest` / `skipRequest`, and a CryptoJS subset for request signing.
   The Scripts tab has insertable snippets for common tasks. Variables set by scripts live for the
   session only, so a token from a login response never lands in a committed file; a variable a
@@ -206,7 +207,10 @@ collection, so they can't end up in a commit.
 ## Security notes
 
 - Scripts run in an embedded QuickJS interpreter with no filesystem, process, or network access
-  beyond `pm.sendRequest`, and a time limit: 5 s of running, plus up to 60 s waiting on timers. That is a guardrail against mistakes, not a security
+  beyond `pm.sendRequest`, and a time limit: 5 s of running, plus up to 60 s waiting on timers.
+  A script stuck inside a built-in the interpreter can't interrupt (`join` on a huge array-like)
+  is abandoned after 7 s; it may keep a CPU core busy until api-man restarts, and quitting
+  doesn't wait for it. Console output keeps 5,000 lines or 1 MB per script. That is a guardrail against mistakes, not a security
   boundary: as with Postman or Bruno, you're running code you or your team wrote. Read the
   scripts in a third-party collection before running it.
 - Secrets marked in an environment or the collection are written only to the `*.local.yaml`
