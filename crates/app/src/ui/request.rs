@@ -170,6 +170,8 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
         // Method picker
         let method_rect = Rect::from_min_size(bar.min, vec2(104.0, height));
         let method_response = ui.interact(method_rect, Id::unique(("method", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let method_name = format!("Method {}", draft.method.as_str());
+        method_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &method_name));
         if method_response.hovered() {
             ui.painter().rect_filled(method_rect.shrink(3.0), CornerRadius::same(6), p.hover);
         }

@@ -14,6 +14,8 @@ mod widgets;
 mod screenshots;
 #[cfg(test)]
 mod e2e;
+#[cfg(test)]
+mod interaction;
 
 use app::{App, Prefs};
 

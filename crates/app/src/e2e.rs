@@ -12,7 +12,7 @@ use apiman_core::store;
 use crate::app::{Action, App, Prefs};
 
 /// A tiny server: POST /login returns a token; GET /me needs it.
-fn serve() -> String {
+pub(crate) fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {

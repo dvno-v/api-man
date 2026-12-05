@@ -130,6 +130,10 @@ local server, scripting, Postman import/export, code generation) and the app's t
 - **End-to-end** (`crates/app/src/e2e.rs`): drives the app's actions against a real HTTP server on
   localhost: create, edit, save, send, a script setting a token, a second request using it through
   bearer auth, rename-on-save, a two-iteration run, cancel, delete, live reload, and tab restore.
+- **Interaction** (`crates/app/src/interaction.rs`): clicks and types through the real widget
+  tree, found by accessibility role and label: opening from the sidebar, the Send button and
+  `Ctrl+Enter`, editing the URL, params, method, and body type, `Ctrl+S`, the command palette,
+  dialogs, the environment menu, and delete from the context menu.
 - **Render** (`crates/app/src/screenshots.rs`): draws every screen, tab, and dialog offscreen
   through wgpu, in both themes, to catch panics and layout loops. Set
   `APIMAN_SCREENSHOTS=<dir>` to save each screen as a PNG.

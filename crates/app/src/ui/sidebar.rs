@@ -261,6 +261,7 @@ impl TreeCx<'_> {
         let p = *self.p;
         let collapsed = self.filter.is_empty() && self.ws.ui.collapsed.contains(&f.id);
         let (rect, response) = self.row(ui, depth, false);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, !collapsed, &f.name));
         let x = rect.left() + 14.0 + depth as f32 * 14.0;
         let cy = rect.center().y;
         let hovered = response.hovered();
@@ -345,6 +346,7 @@ impl TreeCx<'_> {
         let p = *self.p;
         let active = self.ws.active.as_deref() == Some(r.id.as_str());
         let (rect, response) = self.row(ui, depth, active);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, active, &r.name));
         let cy = rect.center().y;
         let x = rect.left() + 16.0 + depth as f32 * 14.0;
         // Show the draft's method and name when open, so edits show up live.

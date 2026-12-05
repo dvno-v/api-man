@@ -114,6 +114,7 @@ pub fn segment(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
     let g = ui.painter().layout_no_wrap(label.to_string(), theme::medium_font(12.0), p.text);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(g.size().x + 20.0, 26.0), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
     let hovered = response.hovered();
     let (fill, stroke, fg) = if selected {
         (p.accent_soft, egui::Stroke::new(1.0, p.accent.gamma_multiply(0.5)), p.accent)

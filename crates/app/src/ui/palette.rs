@@ -240,6 +240,11 @@ pub fn show(app: &mut App, ctx: &Context) {
 fn entry_row(ui: &mut Ui, entry: &Entry, selected: bool, p: &Palette) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let name = match entry {
+        Entry::Theme(t) => format!("Theme: {}", t.label()),
+        other => other.label().to_string(),
+    };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
     let row = rect.shrink2(vec2(8.0, 1.0));
     if selected {
         ui.painter().rect_filled(row, CornerRadius::same(7), p.accent_soft);

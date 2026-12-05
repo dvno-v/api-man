@@ -48,11 +48,12 @@ pub fn button_sized(ui: &mut Ui, icon: Option<&str>, text: &str, kind: Kind, hei
     let size = vec2((content_w + pad * 2.0).max(height), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
-        let enabled = ui.is_enabled();
         let (fill, stroke, fg) = match kind {
             Kind::Primary => {
                 let fill = if pressed || hovered { p.accent_hover } else { p.accent };
@@ -106,6 +107,10 @@ pub fn icon_button_sized(ui: &mut Ui, glyph: &str, tooltip: &str, size: f32, on:
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let response = if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) };
+    let enabled = ui.is_enabled();
+    // The tooltip's first line doubles as the accessible name.
+    let name = tooltip.lines().next().unwrap_or(glyph).to_string();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let fill = if response.is_pointer_button_down_on() {
@@ -147,6 +152,7 @@ pub fn tab(ui: &mut Ui, glyph: Option<&str>, label: &str, count: usize, active: 
     let width = icon_w + text_g.size().x + count_w + 20.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, label));
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
@@ -271,6 +277,8 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         response.mark_changed();
     }
+    let state = *on;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, state, ""));
     let t = ui.ctx().animate_bool_responsive(response.id, *on);
     let bg = if *on { p.accent } else { p.border_strong };
     ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
@@ -287,6 +295,8 @@ pub fn check(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         response.mark_changed();
     }
+    let state = *on;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, ""));
     let hovered = response.hovered();
     if *on {
         ui.painter().rect_filled(rect, CornerRadius::same(4), if hovered { p.accent_hover } else { p.accent });
@@ -445,6 +455,8 @@ pub fn dropdown<R>(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug,
     let (rect, response) = ui.allocate_exact_size(vec2(width, CONTROL), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let name = label.text().to_string();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
     if ui.is_rect_visible(rect) {
         let stroke = if open { p.focus } else if response.hovered() { p.border_strong } else { p.border };
         ui.painter().rect(rect, CornerRadius::same(R_SM + 1), p.raised, Stroke::new(1.0, stroke), StrokeKind::Inside);

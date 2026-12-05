@@ -195,6 +195,7 @@ fn tab_button(
     let name_w = name_g.size().x.min(180.0);
     let width = 14.0 + lead_w + name_w + 8.0 + 20.0 + 8.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, name));
     let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), vec2(20.0, 20.0));
     let close_hovered = ui.rect_contains_pointer(close_rect);
     let hovered = response.hovered();
