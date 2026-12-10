@@ -6,8 +6,8 @@
 #   scripts/macos-app.sh --install    and copy it to /Applications
 #   scripts/macos-app.sh --universal  one app for Apple silicon and Intel Macs
 #
-# Needs only what building api-man already needs: Rust and Apple's command
-# line tools.
+# Uses Rust, Apple's command line tools, and macOS's built-in Perl.
+# Custom Cargo target directories are respected.
 set -eu
 
 universal=0
@@ -36,28 +36,79 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
+work=$(mktemp -d "${TMPDIR:-/tmp}/api-man-build.XXXXXX")
+stage=
+installed=0
+cleanup() {
+	status=$?
+	trap - EXIT
+	trap '' HUP INT TERM
+	if [ -n "$stage" ]; then
+		if [ "$installed" = 0 ] && { [ -e "$stage/previous.app" ] || [ -L "$stage/previous.app" ]; }; then
+			if [ -e "$dest/api-man.app" ] || [ -L "$dest/api-man.app" ] ||
+				! mv "$stage/previous.app" "$dest/api-man.app"; then
+				echo "Could not restore the previous app; it is preserved at $stage/previous.app" >&2
+				stage=
+			fi
+		fi
+		[ -z "$stage" ] || rm -rf "$stage"
+	fi
+	rm -rf "$work"
+	exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Read Cargo's executable path rather than assuming a target directory or
+# architecture. Keep build failures separate from parsing so they cannot be
+# hidden by a successful parser or an executable left from an earlier build.
+build_binary() {
+	messages="$work/cargo.jsonl"
+	cargo build --release -p api-man --bin api-man \
+		--message-format=json-render-diagnostics "$@" >"$messages" || return "$?"
+	binary=$(perl -MJSON::PP -e '
+		binmode STDOUT, ":encoding(UTF-8)";
+		my @binaries;
+		while (<>) {
+			my $message = decode_json($_);
+			next unless $message->{reason} eq "compiler-artifact"
+				&& $message->{target}{name} eq "api-man"
+				&& grep { $_ eq "bin" } @{$message->{target}{kind}};
+			push @binaries, $message->{executable} if defined $message->{executable};
+		}
+		die "Cargo did not report exactly one api-man executable\n" unless @binaries == 1;
+		print $binaries[0];
+	' "$messages") || return "$?"
+	if [ ! -f "$binary" ]; then
+		echo "Cargo reported a missing executable: $binary" >&2
+		return 1
+	fi
+	printf '%s\n' "$binary"
+}
+
 if [ "$universal" = 1 ]; then
 	rustup target add aarch64-apple-darwin x86_64-apple-darwin
-	cargo build --release -p api-man --target aarch64-apple-darwin
-	cargo build --release -p api-man --target x86_64-apple-darwin
-	out=target/universal/release
+	arm_binary=$(build_binary --target aarch64-apple-darwin)
+	intel_binary=$(build_binary --target x86_64-apple-darwin)
+	arm_dir=$(dirname "$arm_binary")
+	target_dir=$(dirname "$(dirname "$arm_dir")")
+	out="$target_dir/universal/release"
 	mkdir -p "$out"
-	lipo -create -output "$out/api-man" \
-		target/aarch64-apple-darwin/release/api-man \
-		target/x86_64-apple-darwin/release/api-man
+	binary="$out/api-man"
+	lipo -create -output "$binary" "$arm_binary" "$intel_binary"
 else
-	cargo build --release -p api-man
-	out=target/release
+	binary=$(build_binary)
+	out=$(dirname "$binary")
 fi
 
 app="$out/api-man.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$out/api-man" "$app/Contents/MacOS/api-man"
+cp "$binary" "$app/Contents/MacOS/api-man"
 
 # Every icon size macOS asks for, from the 1024 px original.
-work=$(mktemp -d "${TMPDIR:-/tmp}/api-man-icon.XXXXXX")
-trap 'rm -rf "$work"' EXIT
 iconset="$work/api-man.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
@@ -112,8 +163,16 @@ if [ "$install" = 1 ]; then
 	dest=/Applications
 	[ -w "$dest" ] || dest="$HOME/Applications"
 	mkdir -p "$dest"
-	rm -rf "$dest/api-man.app"
-	cp -R "$app" "$dest/"
+	# Stage on the destination filesystem so the final moves are renames.
+	# The exit trap restores the previous app if activation fails or is interrupted.
+	stage=$(mktemp -d "$dest/.api-man-install.XXXXXX")
+	cp -R "$app" "$stage/api-man.app"
+	codesign --verify --strict "$stage/api-man.app"
+	if [ -e "$dest/api-man.app" ] || [ -L "$dest/api-man.app" ]; then
+		mv "$dest/api-man.app" "$stage/previous.app"
+	fi
+	mv "$stage/api-man.app" "$dest/api-man.app"
+	installed=1
 	echo "Installed $dest/api-man.app. Open it from Launchpad or Spotlight."
 else
 	echo "Built $app"

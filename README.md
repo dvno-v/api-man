@@ -147,8 +147,11 @@ scripts/macos-app.sh                # or just build target/release/api-man.app
 scripts/macos-app.sh --universal    # one app for both Apple silicon and Intel Macs
 ```
 
-It needs nothing beyond what building api-man already needs (Rust and Apple's command line
-tools). The app is signed ad hoc, which is enough on the Mac that built it. Copied to another
+It uses Rust, Apple's command line tools, and macOS's built-in Perl to read Cargo's build output.
+Custom Cargo target directories and target architectures are respected; the bundle is placed
+beside the executable (or in `<target-dir>/universal/release` with `--universal`). Installation
+verifies a staged copy and keeps the previous app available for rollback until replacement succeeds.
+The app is signed ad hoc, which is enough on the Mac that built it. Copied to another
 Mac, Gatekeeper blocks the first launch: right-click it and choose *Open*, or run
 `xattr -dr com.apple.quarantine /Applications/api-man.app`.
 
