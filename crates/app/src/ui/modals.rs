@@ -530,6 +530,7 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
     let p = Palette::of(ctx);
     let mut s: RequestSettings = app.app_state.settings.clone();
     let mut theme = app.prefs.theme;
+    let mut auto_save = app.prefs.auto_save;
     let mut clear = false;
     let (_, dismissed) = dialog(ctx, "settings", "Settings", "Stored on this machine, not in any collection.", 500.0, |ui| {
         widgets::caption(ui, "Appearance");
@@ -540,6 +541,14 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
                     theme = choice;
                 }
             }
+        });
+        ui.add_space(10.0);
+        widgets::caption(ui, "Editing");
+        ui.add_space(4.0);
+        auth::form_row(ui, "Auto-save", |ui| {
+            widgets::switch(ui, &mut auto_save);
+            let note = if auto_save { "Edits save a second after you stop typing" } else { "Save with Ctrl+S" };
+            ui.label(RichText::new(widgets::shortcut(note)).size(12.0).color(p.text_faint));
         });
         ui.add_space(10.0);
         widgets::caption(ui, "Requests");
@@ -602,6 +611,7 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
         app.prefs.theme = theme;
         theme.apply(ctx);
     }
+    app.prefs.auto_save = auto_save;
     if s != app.app_state.settings {
         app.act(Action::SetSettings(s));
     }

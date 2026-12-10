@@ -17,6 +17,11 @@ pub fn url_id(request_id: &str) -> Id {
     Id::unique(("url", request_id))
 }
 
+/// The request's name field, in the header.
+pub fn name_id(request_id: &str) -> Id {
+    Id::unique(("name", request_id))
+}
+
 /// The key/value table on one of a request's tabs; its cells are
 /// `.with(("k", row))` and `.with(("v", row))`.
 pub fn kv_id(request_id: &str, tab: ReqTab) -> Id {
@@ -82,7 +87,7 @@ fn header(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
             ui.label(RichText::new(crumb).size(12.5).color(p.text_faint));
             ui.label(RichText::new(icon::CARET_RIGHT).size(10.0).color(p.text_faint));
         }
-        let name_id = Id::unique(("name", id));
+        let name_id = name_id(id);
         let focused = ui.memory(|m| m.has_focus(name_id));
         let width = ui.painter().layout_no_wrap(draft.name.clone(), theme::semibold_font(15.0), p.text).size().x + 24.0;
         let response = ui.add(

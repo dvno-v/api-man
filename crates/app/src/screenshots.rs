@@ -240,6 +240,21 @@ fn every_tab_renders() {
 }
 
 #[test]
+fn find_in_the_response_renders() {
+    for (theme, name) in [(Theme::Dark, "find-dark"), (Theme::Light, "find-light")] {
+        let (_fx, mut h) = main_screen(theme, Split::Columns);
+        h.state_mut().apply(Action::FindInResponse);
+        h.state_mut().ws.as_mut().unwrap().ui.find.query = "name".into();
+        settle(&mut h);
+        h.state_mut().ws.as_mut().unwrap().ui.find.step(1);
+        settle(&mut h);
+        let find = &h.state().ws.as_ref().unwrap().ui.find;
+        assert_eq!((find.matches.len(), find.current), (4, 1));
+        save(&mut h, name);
+    }
+}
+
+#[test]
 fn overlays_render() {
     let (_fx, mut h) = main_screen(Theme::Dark, Split::Columns);
     h.state_mut().apply(Action::TogglePalette);

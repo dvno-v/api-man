@@ -175,6 +175,7 @@ fn closing_a_dirty_tab_asks_first_and_cancel_aborts_a_send() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
     let mut app = setup(&root, "http://10.255.255.1:9");
+    app.prefs.auto_save = false;
     app.apply(Action::CreateRequest(root.clone(), "Slow".into()));
     let id = find(&app, "Slow").id;
     app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/".into();
@@ -299,6 +300,7 @@ fn leaving_a_collection_with_unsaved_edits_asks_first() {
     let other = dir.path().join("b");
     store::init_collection(&other, "B").unwrap();
     let mut app = setup(&root, "http://localhost");
+    app.prefs.auto_save = false;
     app.apply(Action::CreateRequest(root.clone(), "One".into()));
     let one = find(&app, "One").id;
     app.ws.as_mut().unwrap().drafts.get_mut(&one).unwrap().url = "https://edited".into();
@@ -648,4 +650,99 @@ fn a_deleted_requests_send_doesnt_reach_a_new_one_at_its_path() {
     let ws = app.ws.as_ref().unwrap();
     assert!(!ws.sending.contains_key(&slow.id));
     assert!(!ws.results.contains_key(&slow.id), "the new request has no response yet");
+}
+
+#[test]
+fn auto_save_writes_edits_once_typing_pauses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a");
+    let mut app = setup(&root, "http://localhost");
+    assert!(app.prefs.auto_save, "on by default");
+    app.apply(Action::CreateRequest(root.clone(), "Auto".into()));
+    let id = find(&app, "Auto").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "https://first".into();
+
+    // The first frame after an edit starts the pause; nothing is written yet.
+    app.flush_debounced();
+    let ws = app.ws.as_ref().unwrap();
+    assert!(ws.is_dirty(&id));
+    assert!(ws.drafts_save_at.is_some_and(|at| at > Instant::now()));
+    assert!(!std::fs::read_to_string(&id).unwrap().contains("https://first"));
+
+    // Once the pause is over, the edit is on disk.
+    app.ws.as_mut().unwrap().drafts_save_at = Some(Instant::now() - Duration::from_millis(1));
+    app.flush_debounced();
+    assert!(!app.ws.as_ref().unwrap().is_dirty(&id));
+    assert!(app.ws.as_ref().unwrap().drafts_save_at.is_none());
+    assert!(std::fs::read_to_string(&id).unwrap().contains("https://first"));
+
+    // A name still being typed waits, since saving it renames the file.
+    let name_field = crate::ui::request::name_id(&id);
+    app.ctx.memory_mut(|m| m.request_focus(name_field));
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().name = "Renam".into();
+    app.flush_debounced();
+    app.ws.as_mut().unwrap().drafts_save_at = Some(Instant::now() - Duration::from_millis(1));
+    app.flush_debounced();
+    assert!(app.ws.as_ref().unwrap().is_dirty(&id), "not renamed mid-word");
+    assert!(Path::new(&id).exists());
+
+    // Once typed, the file is renamed with it.
+    app.ctx.memory_mut(|m| m.surrender_focus(name_field));
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().name = "Renamed".into();
+    app.ws.as_mut().unwrap().drafts_save_at = Some(Instant::now() - Duration::from_millis(1));
+    app.flush_debounced();
+    let renamed = find(&app, "Renamed").id;
+    assert_ne!(renamed, id);
+    assert!(!Path::new(&id).exists());
+    assert_eq!(app.ws.as_ref().unwrap().active.as_deref(), Some(renamed.as_str()));
+    assert!(app.dirty_names().is_empty());
+
+    // Closing a tab with edits saves them instead of asking.
+    app.ws.as_mut().unwrap().drafts.get_mut(&renamed).unwrap().url = "https://second".into();
+    app.apply(Action::CloseTab(renamed.clone()));
+    assert!(app.modal.is_none(), "no discard prompt");
+    assert!(!app.ws.as_ref().unwrap().tabs.contains(&renamed));
+    assert!(std::fs::read_to_string(&renamed).unwrap().contains("https://second"));
+
+    // Leaving the collection saves too, with no prompt.
+    app.apply(Action::OpenRequest(renamed.clone()));
+    app.ws.as_mut().unwrap().drafts.get_mut(&renamed).unwrap().url = "https://third".into();
+    app.apply(Action::CloseWorkspace);
+    assert!(app.ws.is_none() && app.modal.is_none());
+    assert!(std::fs::read_to_string(&renamed).unwrap().contains("https://third"));
+
+    // Off: edits wait for Ctrl+S, and leaving asks.
+    app.load_workspace(root.clone());
+    app.prefs.auto_save = false;
+    app.apply(Action::OpenRequest(renamed.clone()));
+    app.ws.as_mut().unwrap().drafts.get_mut(&renamed).unwrap().url = "https://fourth".into();
+    app.flush_now();
+    assert_eq!(app.dirty_names(), vec!["Renamed".to_string()]);
+    app.apply(Action::CloseWorkspace);
+    assert!(matches!(app.modal, Some(crate::app::Modal::Leave { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_auto_save_is_reported_once_and_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("f");
+    let mut app = setup(&root, "http://localhost");
+    app.apply(Action::CreateFolder(root.clone(), "Locked".into()));
+    app.apply(Action::CreateRequest(root.join("locked"), "One".into()));
+    let one = find(&app, "One").id;
+    app.ws.as_mut().unwrap().drafts.get_mut(&one).unwrap().url = "https://edited".into();
+    let toasts = app.toasts.len();
+    set_mode(&root.join("locked"), 0o500);
+    app.flush_now();
+    assert_eq!(app.toasts.len(), toasts + 1, "reported");
+    assert!(app.ws.as_ref().unwrap().drafts_save_at.is_some_and(|at| at > Instant::now()), "retried later");
+    app.flush_now();
+    assert_eq!(app.toasts.len(), toasts + 1, "once");
+    assert_eq!(app.dirty_names(), vec!["One".to_string()], "still unsaved, so quitting asks");
+    set_mode(&root.join("locked"), 0o755);
+    app.ws.as_mut().unwrap().drafts_save_at = Some(Instant::now() - Duration::from_millis(1));
+    app.flush_debounced();
+    assert!(app.dirty_names().is_empty());
+    assert!(std::fs::read_to_string(&one).unwrap().contains("https://edited"));
 }

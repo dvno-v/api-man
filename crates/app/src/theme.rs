@@ -43,6 +43,8 @@ pub struct Palette {
     pub rose_soft: Color32,
     pub blue_soft: Color32,
     pub selection: Color32,
+    /// Behind text that matches a search.
+    pub mark: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -86,6 +88,7 @@ pub const LIGHT: Palette = Palette {
     rose_soft: soft(0xd33b52, 31),
     blue_soft: soft(0x2563c9, 31),
     selection: soft(0x5b63d3, 46),
+    mark: soft(0xf2b01e, 92),
 };
 
 pub const DARK: Palette = Palette {
@@ -116,6 +119,7 @@ pub const DARK: Palette = Palette {
     rose_soft: soft(0xf0687d, 36),
     blue_soft: soft(0x5ba3f5, 36),
     selection: soft(0x7079e8, 71),
+    mark: soft(0xe0b355, 82),
 };
 
 impl Palette {

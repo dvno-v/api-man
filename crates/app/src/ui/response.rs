@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use egui::{Align, Align2, CornerRadius, Layout, RichText, Sense, Stroke, Ui, vec2};
+use egui::{Align, Align2, CornerRadius, Id, Key, Layout, RichText, Sense, Stroke, Ui, vec2};
 
 use apiman_core::{ExecResult, HttpResponse, LogLevel};
 
 use crate::app::{Action, App, BodyViewCache, ImageCache, ModalKind, RespTab};
-use crate::body_view;
+use crate::body_view::{self, BodyView};
+use crate::find::FindState;
 use crate::code_editor::{self, EditorOptions};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, icon, Kind};
@@ -75,13 +76,18 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
     ws.ui.resp_tab = tab;
     ui.add_space(8.0);
     if tab == RespTab::Body && !response.body.is_empty() {
-        body_toolbar(ui, id, &response, &mut ws.ui.raw, &mut prefs.wrap_response, actions, &p);
+        body_toolbar(ui, id, &response, &mut ws.ui.raw, &mut prefs.wrap_response, &mut ws.ui.find, actions, &p);
         ui.add_space(8.0);
     }
 
-    let raw = ws.ui.raw;
+    let view = (tab == RespTab::Body && response.is_text && !response.body.is_empty())
+        .then(|| text_view(&mut ws.ui.body_views, id, &response, ws.ui.raw));
+    if let Some(view) = view.as_ref().filter(|_| ws.ui.find.open) {
+        find_bar(ui, &mut ws.ui.find, view, &p);
+        ui.add_space(8.0);
+    }
     match tab {
-        RespTab::Body => body(ui, id, &response, raw, prefs.wrap_response, &mut ws.ui.body_views, &mut ws.ui.images, actions, &p),
+        RespTab::Body => body(ui, id, &response, view, prefs.wrap_response, &mut ws.ui.find, &mut ws.ui.images, actions, &p),
         RespTab::Headers => scroll(ui, "resp-headers", |ui| {
             let rows: Vec<(String, String)> = response.headers.clone();
             pairs_table(ui, &rows, &p);
@@ -105,7 +111,8 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
     }
 }
 
-fn body_toolbar(ui: &mut Ui, id: &str, response: &HttpResponse, raw: &mut bool, wrap: &mut bool, actions: &mut Vec<Action>, p: &Palette) {
+#[allow(clippy::too_many_arguments)]
+fn body_toolbar(ui: &mut Ui, id: &str, response: &HttpResponse, raw: &mut bool, wrap: &mut bool, find: &mut FindState, actions: &mut Vec<Action>, p: &Palette) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if response.is_text {
@@ -130,9 +137,75 @@ fn body_toolbar(ui: &mut Ui, id: &str, response: &HttpResponse, raw: &mut bool, 
                 if widgets::icon_button_sized(ui, icon::TEXT_ALIGN_LEFT, if *wrap { "Soft wrap: on" } else { "Soft wrap: off" }, 26.0, *wrap).clicked() {
                     *wrap = !*wrap;
                 }
+                if widgets::icon_button_sized(ui, icon::MAGNIFYING_GLASS, &widgets::shortcut("Find (Ctrl+F)"), 26.0, find.open).clicked() {
+                    if find.open {
+                        find.close();
+                    } else {
+                        find.show();
+                    }
+                }
             }
         });
     });
+}
+
+/// The find bar's query field.
+pub fn find_field_id() -> Id {
+    Id::unique("response-find")
+}
+
+/// The query, the match count, previous and next, and close. Enter goes to
+/// the next match, Shift+Enter the previous, Esc closes.
+fn find_bar(ui: &mut Ui, find: &mut FindState, view: &Arc<BodyView>, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let field = find_field_id();
+        if std::mem::take(&mut find.focus) {
+            ui.memory_mut(|m| m.request_focus(field));
+            // Select the last query, so typing replaces it.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&find.query)));
+            state.store(ui.ctx(), field);
+        }
+        let response = widgets::text_field(ui, field, &mut find.query, "Find in the body", 260.0);
+        // Searched here, so the count beside the field is for what it holds.
+        find.update(view);
+        let (enter, escape, back) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
+        if response.lost_focus() && escape {
+            find.close();
+            return;
+        }
+        if response.lost_focus() && enter {
+            find.step(if back { -1 } else { 1 });
+            ui.memory_mut(|m| m.request_focus(field));
+        }
+        ui.add_space(6.0);
+        let none = find.matches.is_empty() && !find.query.is_empty();
+        ui.label(RichText::new(find.count_label()).size(12.0).color(if none { p.rose } else { p.text_faint }));
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!find.matches.is_empty(), |ui| {
+            if widgets::icon_button(ui, icon::CARET_UP, "Previous match (Shift+Enter)").clicked() {
+                find.step(-1);
+            }
+            if widgets::icon_button(ui, icon::CARET_DOWN, "Next match (Enter)").clicked() {
+                find.step(1);
+            }
+        });
+        if widgets::icon_button(ui, icon::X, "Close find (Esc)").clicked() {
+            find.close();
+        }
+    });
+}
+
+/// How a text body is shown, worked out once per response.
+fn text_view(cache: &mut std::collections::HashMap<String, BodyViewCache>, id: &str, response: &HttpResponse, raw: bool) -> Arc<BodyView> {
+    let fresh = cache.get(id).is_some_and(|c| std::ptr::eq(c.body.as_ptr(), Arc::as_ptr(&response.body)) && c.raw == raw);
+    if !fresh {
+        let content_type = response.content_type().unwrap_or("");
+        let view = body_view::view_body(&response.text(), Some(content_type), raw);
+        cache.insert(id.to_string(), BodyViewCache { body: Arc::downgrade(&response.body), raw, view: Arc::new(view) });
+    }
+    cache.get(id).map(|c| c.view.clone()).expect("just cached")
 }
 
 fn scroll(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
@@ -320,9 +393,9 @@ fn body(
     ui: &mut Ui,
     id: &str,
     response: &HttpResponse,
-    raw: bool,
+    view: Option<Arc<BodyView>>,
     wrap_pref: bool,
-    cache: &mut std::collections::HashMap<String, BodyViewCache>,
+    find: &mut FindState,
     images: &mut std::collections::HashMap<String, ImageCache>,
     actions: &mut Vec<Action>,
     p: &Palette,
@@ -332,7 +405,7 @@ fn body(
         return;
     }
     let content_type = response.content_type().unwrap_or("").to_string();
-    if !response.is_text {
+    let Some(view) = view.filter(|_| response.is_text) else {
         let mut not_shown = None;
         if content_type.starts_with("image/") && !content_type.contains("svg") {
             match image_uri(ui.ctx(), images, id, response, &content_type) {
@@ -363,25 +436,21 @@ fn body(
             });
         });
         return;
-    }
+    };
 
-    let fresh = cache.get(id).is_some_and(|c| std::ptr::eq(c.body.as_ptr(), Arc::as_ptr(&response.body)) && c.raw == raw);
-    if !fresh {
-        let view = body_view::view_body(&response.text(), Some(&content_type), raw);
-        cache.insert(id.to_string(), BodyViewCache { body: Arc::downgrade(&response.body), raw, view: Arc::new(view) });
-    }
-    let view = cache.get(id).map(|c| c.view.clone()).expect("just cached");
     if let Some(notice) = &view.notice {
         ui.label(RichText::new(format!("{}  {notice}", icon::INFO)).size(12.0).color(p.text_faint));
         ui.add_space(6.0);
     }
     let mut text: &str = view.text.as_str();
+    let (marks, current) = if find.open { (find.matches.as_slice(), find.chars.get(find.current).cloned()) } else { (&[][..], None) };
     code_editor::show(
         ui,
         ("response-body", id),
         &mut text,
-        EditorOptions { lang: view.lang, wrap: view.wrap && wrap_pref, highlight: true, ..Default::default() },
+        EditorOptions { lang: view.lang, wrap: view.wrap && wrap_pref, highlight: true, marks, current, reveal: find.reveal, ..Default::default() },
     );
+    find.reveal = false;
 }
 
 fn pairs_table(ui: &mut Ui, rows: &[(String, String)], p: &Palette) {

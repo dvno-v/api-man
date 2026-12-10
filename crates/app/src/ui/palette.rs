@@ -76,6 +76,9 @@ fn entries(app: &App) -> Vec<Entry> {
         out.push(cmd(icon::COOKIE, "Cookies", "", Action::Show(ModalKind::Cookies)));
         out.push(cmd(icon::CODE, "Generate code for this request", "Ctrl+Shift+C", Action::Show(ModalKind::Snippet)));
         out.push(cmd(icon::FLOPPY_DISK, "Save request", "Ctrl+S", Action::SaveActive));
+        if ws.active.as_deref().is_some_and(|id| id != crate::app::RUNNER_TAB) {
+            out.push(cmd(icon::MAGNIFYING_GLASS, "Find in the response", "Ctrl+F", Action::FindInResponse));
+        }
         out.push(cmd(icon::ARROW_CLOCKWISE, "Reload collection from disk", "", Action::Refresh));
         out.push(cmd(icon::UPLOAD_SIMPLE, "Export to Postman", "", Action::ExportPostman));
         out.push(cmd(icon::DOWNLOAD_SIMPLE, "Import Postman environment", "", Action::ImportPostmanEnvironment));

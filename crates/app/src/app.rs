@@ -40,6 +40,8 @@ pub struct Prefs {
     pub theme: ThemeChoice,
     pub split: Split,
     pub wrap_response: bool,
+    /// Save request edits by themselves once typing pauses.
+    pub auto_save: bool,
     /// Open tabs per collection folder, restored when it is opened again.
     pub open_tabs: std::collections::BTreeMap<String, OpenTabs>,
 }
@@ -52,7 +54,7 @@ pub struct OpenTabs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, split: Split::Columns, wrap_response: true, open_tabs: Default::default() }
+        Prefs { theme: ThemeChoice::System, split: Split::Columns, wrap_response: true, auto_save: true, open_tabs: Default::default() }
     }
 }
 
@@ -188,6 +190,8 @@ pub struct WorkspaceUi {
     /// Image responses handed to egui, by request.
     pub images: HashMap<String, ImageCache>,
     pub send_started: HashMap<String, Instant>,
+    /// Find in the response body (Ctrl+F).
+    pub find: crate::find::FindState,
 }
 
 /// Caches name their body weakly: a raw address could be reused by a later
@@ -259,6 +263,10 @@ pub struct Workspace {
     /// leaving or quitting asks first.
     pub meta_save_failed: bool,
     pub env_save_failed: bool,
+    /// When edited requests are next saved, with auto-save on.
+    pub drafts_save_at: Option<Instant>,
+    /// Requests whose last auto-save failed: reported once, then retried.
+    pub drafts_save_failed: HashSet<String>,
 }
 
 /// A send in flight. Its response comes back tagged with `token`, which
@@ -438,6 +446,8 @@ pub enum Action {
     Copy(String),
     SaveResponse(String),
     ImportCurl(String, String),
+    /// Open the find bar over the active request's response body.
+    FindInResponse,
 }
 
 /// Modals that can be opened by name from anywhere.
@@ -463,6 +473,18 @@ pub enum Msg {
 
 /// How long a failed autosave waits before trying again.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
+
+/// How long request edits wait after the last keystroke or click before
+/// auto-save writes them.
+pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// Input that may be editing a request, so auto-save waits for it to pause.
+fn is_edit_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_) | egui::Event::Key { pressed: true, .. } | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::PointerButton { pressed: true, .. }
+    )
+}
 
 /// The network runtime. Dropping it doesn't wait for work still going (a
 /// slow send, a large body being decoded): quitting is immediate.
@@ -690,10 +712,25 @@ impl App {
         }
     }
 
-    /// Saves edits made in the collection and environment modals once typing pauses.
+    /// Saves what is waiting for typing to pause: edits made in the
+    /// collection and environment modals, and, with auto-save on, requests.
     pub fn flush_debounced(&mut self) {
+        self.flush(false);
+    }
+
+    fn flush(&mut self, force: bool) {
         let now = Instant::now();
-        let Some(ws) = self.ws.as_mut() else { return };
+        let settings = self.flush_settings(now);
+        let requests = self.autosave_requests(now, force);
+        if let Some(at) = settings.into_iter().chain(requests).min() {
+            self.ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    /// Writes collection and environment edits whose pause is over. Returns
+    /// when the next is due.
+    fn flush_settings(&mut self, now: Instant) -> Option<Instant> {
+        let ws = self.ws.as_mut()?;
         let mut errors = Vec::new();
         let mut wrote = false;
         // A failed write stays pending, so a reload doesn't swap the edits for
@@ -736,16 +773,75 @@ impl App {
                 }
             }
         }
-        let pending = ws.meta_save_at.or(ws.env_save_at);
+        let pending = ws.meta_save_at.into_iter().chain(ws.env_save_at).min();
         for e in errors {
             self.error(e);
         }
         if wrote {
             self.check_secret_files();
         }
-        if let Some(at) = pending {
-            self.ctx.request_repaint_after(at.saturating_duration_since(now));
+        pending
+    }
+
+    /// With auto-save on, writes edited requests once input has paused for
+    /// [`AUTOSAVE_DELAY`]; `force` writes them now (quitting, closing,
+    /// leaving the collection). A failure is reported once and retried, and
+    /// the request stays unsaved, so quitting still asks. Returns when the
+    /// next save is due.
+    fn autosave_requests(&mut self, now: Instant, force: bool) -> Option<Instant> {
+        if !self.prefs.auto_save {
+            return None;
         }
+        let ctx = self.ctx.clone();
+        let editing = !force && ctx.input(|i| i.events.iter().any(is_edit_event));
+        let ws = self.ws.as_mut()?;
+        let dirty: Vec<String> = ws.tabs.iter().filter(|id| ws.is_dirty(id)).cloned().collect();
+        if dirty.is_empty() {
+            ws.drafts_save_at = None;
+            return None;
+        }
+        if editing || ws.drafts_save_at.is_none() {
+            ws.drafts_save_at = Some(now + AUTOSAVE_DELAY);
+        }
+        if !force && ws.drafts_save_at.is_some_and(|at| at > now) {
+            return ws.drafts_save_at;
+        }
+        // A new name renames the file: wait until it has been typed.
+        let naming = |id: &String| {
+            !force
+                && ctx.memory(|m| m.has_focus(crate::ui::request::name_id(id)))
+                && ws.drafts.get(id).map(|d| &d.name) != ws.saved.get(id).map(|s| &s.name)
+        };
+        let (waiting, due): (Vec<String>, Vec<String>) = dirty.into_iter().partition(naming);
+        let mut errors = Vec::new();
+        let mut failed = false;
+        for id in due {
+            match self.write_request(&id) {
+                Ok(_) => {
+                    if let Some(ws) = self.ws.as_mut() {
+                        ws.drafts_save_failed.remove(&id);
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    if self.ws.as_mut().is_some_and(|ws| ws.drafts_save_failed.insert(id.clone())) {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+        for e in errors {
+            self.toast(ToastKind::Error, "Auto-save failed", e);
+        }
+        let ws = self.ws.as_mut()?;
+        ws.drafts_save_at = if failed {
+            Some(now + SAVE_RETRY)
+        } else if !waiting.is_empty() {
+            Some(now + AUTOSAVE_DELAY)
+        } else {
+            None
+        };
+        ws.drafts_save_at
     }
 
     /// Warns, once per file and session, when git would commit a secrets
@@ -767,14 +863,15 @@ impl App {
         }
     }
 
-    /// Writes any pending debounced edits right away (on close).
+    /// Writes any pending debounced edits right away (on close), and with
+    /// auto-save on, every edited request.
     pub fn flush_now(&mut self) {
         if let Some(ws) = self.ws.as_mut() {
             let past = Instant::now() - Duration::from_secs(1);
             ws.meta_save_at = ws.meta_save_at.map(|_| past);
             ws.env_save_at = ws.env_save_at.map(|_| past);
         }
-        self.flush_debounced();
+        self.flush(true);
     }
 
     // ---------------------------------------------------------------------
@@ -834,6 +931,8 @@ impl App {
             env_save_at: None,
             meta_save_failed: false,
             env_save_failed: false,
+            drafts_save_at: None,
+            drafts_save_failed: HashSet::new(),
         });
         self.modal = None;
 
@@ -1056,7 +1155,18 @@ impl App {
 
             Action::OpenRequest(id) => self.open_request(&id),
             Action::CloseTab(id) => {
-                let dirty = self.ws.as_ref().is_some_and(|ws| ws.is_dirty(&id));
+                let mut id = id;
+                let mut dirty = self.ws.as_ref().is_some_and(|ws| ws.is_dirty(&id));
+                // With auto-save on, closing saves; if that fails, it asks.
+                if dirty && self.prefs.auto_save {
+                    match self.write_request(&id) {
+                        Ok(now) => {
+                            id = now;
+                            dirty = false;
+                        }
+                        Err(e) => self.error(e),
+                    }
+                }
                 if dirty {
                     let name = self.ws.as_ref().and_then(|ws| ws.drafts.get(&id)).map(|r| r.name.clone()).unwrap_or_default();
                     self.modal = Some(Modal::Confirm {
@@ -1118,6 +1228,9 @@ impl App {
                         self.toast(ToastKind::Error, "Not quitting: some changes couldn't be saved", "");
                         return;
                     }
+                } else {
+                    // Or the flush on exit would auto-save what was discarded.
+                    self.apply(Action::DiscardAll);
                 }
                 self.quit_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1187,7 +1300,9 @@ impl App {
                 Ok(_) => self.refresh(),
                 Err(e) => self.error(e.0),
             },
-            Action::RenameRequest(id, name) => self.rename_request(&id, &name),
+            Action::RenameRequest(id, name) => {
+                self.rename_request(&id, &name);
+            }
             Action::RenameFolder(id, name) => {
                 let folder = self.ws.as_ref().and_then(|ws| match ws.collection.find(&id) {
                     Some(TreeNode::Folder(f)) => Some(f.clone()),
@@ -1429,6 +1544,14 @@ impl App {
                 self.toast(ToastKind::Success, "Copied to clipboard", "");
             }
             Action::SaveResponse(id) => self.save_response(&id),
+            Action::FindInResponse => {
+                if let Some(ws) = self.ws.as_mut()
+                    && ws.active.as_deref().is_some_and(|id| id != RUNNER_TAB)
+                {
+                    ws.ui.find.show();
+                    ws.ui.resp_tab = RespTab::Body;
+                }
+            }
             Action::ImportCurl(id, command) => match codegen::parse_curl(&command) {
                 Ok(parsed) => {
                     if let Some(draft) = self.ws.as_mut().and_then(|ws| ws.drafts.get_mut(&id)) {
@@ -1438,7 +1561,8 @@ impl App {
                         draft.headers = parsed.headers;
                         draft.body = parsed.body;
                         draft.auth = parsed.auth;
-                        self.toast(ToastKind::Success, "Imported the cURL command", "Review it, then save.");
+                        let next = if self.prefs.auto_save { "Review it." } else { "Review it, then save." };
+                        self.toast(ToastKind::Success, "Imported the cURL command", next);
                     }
                 }
                 Err(e) => self.error(format!("Could not read that cURL command: {e}")),
@@ -1505,27 +1629,45 @@ impl App {
         }
     }
 
+    /// Saves a request when asked to. A failure is always reported, and
+    /// auto-save doesn't report it again.
     fn save(&mut self, id: &str) {
-        let Some(draft) = self.ws.as_ref().and_then(|ws| ws.drafts.get(id).cloned()) else { return };
-        let saved_name = self.ws.as_ref().and_then(|ws| ws.saved.get(id)).map(|r| r.name.clone());
-        if let Err(e) = store::save_request(&draft) {
-            self.error(e.0);
-            return;
+        let result = self.write_request(id);
+        let Some(ws) = self.ws.as_mut() else { return };
+        match result {
+            Ok(now) => {
+                ws.drafts_save_failed.remove(id);
+                ws.drafts_save_failed.remove(&now);
+            }
+            Err(e) => {
+                ws.drafts_save_failed.insert(id.to_string());
+                self.error(e);
+            }
         }
+    }
+
+    /// Writes a request's edits to its file, renaming the file if the name
+    /// changed. Returns the request's id afterwards.
+    fn write_request(&mut self, id: &str) -> Result<String, String> {
+        let Some(draft) = self.ws.as_ref().and_then(|ws| ws.drafts.get(id).cloned()) else { return Ok(id.to_string()) };
+        let saved_name = self.ws.as_ref().and_then(|ws| ws.saved.get(id)).map(|r| r.name.clone());
+        store::save_request(&draft).map_err(|e| e.0)?;
         if let Some(ws) = self.ws.as_mut() {
             ws.saved.insert(id.to_string(), draft.clone());
         }
         // A changed name means a changed file name too.
         if saved_name.is_some_and(|n| n != draft.name) && !draft.name.trim().is_empty() {
-            self.rename_request(id, &draft.name.clone());
-        } else {
-            self.refresh();
+            return Ok(self.rename_request(id, &draft.name.clone()).unwrap_or_else(|| id.to_string()));
         }
+        self.refresh();
+        Ok(id.to_string())
     }
 
-    fn rename_request(&mut self, id: &str, name: &str) {
-        let Some(ws) = self.ws.as_ref() else { return };
-        let Some(current) = ws.drafts.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned()) else { return };
+    /// Renames a request's file. Returns its new id, or `None` if it failed
+    /// (and said so).
+    fn rename_request(&mut self, id: &str, name: &str) -> Option<String> {
+        let ws = self.ws.as_ref()?;
+        let current = ws.drafts.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned())?;
         let was_dirty = ws.is_dirty(id);
         // Rename what is on disk, so unsaved edits stay unsaved.
         let on_disk = ws.saved.get(id).cloned().or_else(|| ws.collection.find_request(id).cloned()).unwrap_or(current.clone());
@@ -1533,7 +1675,7 @@ impl App {
             Ok(r) => r,
             Err(e) => {
                 self.error(e.0);
-                return;
+                return None;
             }
         };
         let new_id = renamed.id.clone();
@@ -1549,6 +1691,7 @@ impl App {
             }
         }
         self.refresh();
+        Some(new_id)
     }
 
     fn move_request(&mut self, id: &str, dir: &Path) {

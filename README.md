@@ -91,8 +91,9 @@ unchanged.
   common "is it a 200" without script boilerplate.
 - **Responses**: status, timing, size, and redirect chain; pretty-printed and highlighted JSON,
   XML, and HTML; images shown inline; headers, cookies, test results, script console, and exactly
-  what was sent (copyable as cURL). Large and single-line bodies degrade gracefully instead of
-  freezing the window.
+  what was sent (copyable as cURL). `Ctrl+F` finds text in the body, ignoring case: every match
+  is marked, and `Enter` / `Shift+Enter` step through them. Large and single-line bodies degrade
+  gracefully instead of freezing the window.
 - **Cookies**: a session cookie jar like a browser's, with a manager to inspect and delete them.
 - **Collection runner**: run a folder or the whole collection, with iterations, a delay, and
   stop-on-failure. Requests share one variable scope, so a login request can hand a token to
@@ -103,10 +104,15 @@ unchanged.
 - **Postman import and export**: reads v2.0 and v2.1 collections and environments, writes v2.1.
 - **Live reload**: edits from your editor, a `git pull`, or a branch switch appear without a
   manual refresh. Unsaved edits in open tabs are kept.
+- **Auto-save**: request edits are written a second after you stop typing, and closing a tab,
+  switching collections, or quitting saves what is left. A new name renames the file once you've
+  finished typing it. Turn it off in Settings to save with `Ctrl+S` instead; then closing or
+  leaving with unsaved edits asks first. A save that fails is reported, retried, and keeps the
+  request marked unsaved.
 - **Interface**: tabs with unsaved markers, a command palette (`Ctrl+K`) to jump to any request or
   action, drag a request onto a folder to move it, right-click menus, side-by-side or stacked
   panes, and light and dark themes that follow the system by default. Open tabs come back when you
-  reopen a collection, and quitting or switching collections with unsaved edits asks first.
+  reopen a collection.
 
 ### Postman compatibility
 
@@ -129,6 +135,22 @@ cargo build --release -p api-man    # binary at target/release/api-man
 ```
 
 On Linux the native file dialogs use the XDG desktop portal, which most desktops provide.
+
+### macOS app
+
+Double-clicking the bare binary opens it in Terminal. To get an app that opens from Finder,
+Launchpad, Spotlight, and the Dock, build the bundle:
+
+```bash
+scripts/macos-app.sh --install      # builds api-man.app and copies it to /Applications
+scripts/macos-app.sh                # or just build target/release/api-man.app
+scripts/macos-app.sh --universal    # one app for both Apple silicon and Intel Macs
+```
+
+It needs nothing beyond what building api-man already needs (Rust and Apple's command line
+tools). The app is signed ad hoc, which is enough on the Mac that built it. Copied to another
+Mac, Gatekeeper blocks the first launch: right-click it and choose *Open*, or run
+`xattr -dr com.apple.quarantine /Applications/api-man.app`.
 
 ### Tests
 
@@ -162,6 +184,7 @@ local server, scripting, Postman import/export, code generation) and the app's t
 | `Ctrl+N` | New request next to the current one |
 | `Ctrl+W` | Close the tab |
 | `Ctrl+L` | Focus the URL |
+| `Ctrl+F` | Find in the response body (`Enter` / `Shift+Enter`: next / previous, `Esc`: close) |
 | `Ctrl+E` | Environments |
 | `Ctrl+Shift+C` | Generate code for the request |
 | `Ctrl+Shift+Enter` | Run the collection |
@@ -248,6 +271,7 @@ filesystems. Use *Reload from disk* in the collection menu or the sidebar's `…
 ## Licence
 
 MIT. The bundled fonts, Inter and JetBrains Mono, are under the SIL Open Font License; see
-`crates/app/assets/fonts/`. The bundled public suffix list
+`crates/app/assets/fonts/`. The icon's lightning bolt is from Phosphor Icons (MIT), and
+`scripts/make-icon.py` redraws it. The bundled public suffix list
 (`crates/core/assets/public_suffix_list.dat`, from publicsuffix.org) is under the Mozilla Public
 License 2.0.

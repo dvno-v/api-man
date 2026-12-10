@@ -5,6 +5,7 @@
 mod app;
 mod body_view;
 mod code_editor;
+mod find;
 mod fuzzy;
 mod theme;
 mod ui;
@@ -73,12 +74,33 @@ impl eframe::App for ApiMan {
     }
 }
 
+/// The window and Dock icon, at 256 px: the most the Dock shows. Without
+/// one, eframe shows egui's logo, even over an app bundle's own icon.
+fn icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory_with_format(include_bytes!("../assets/icon.png"), image::ImageFormat::Png).ok()?;
+    let image = image.resize_exact(256, 256, image::imageops::FilterType::Triangle).into_rgba8();
+    Some(egui::IconData { width: image.width(), height: image.height(), rgba: image.into_raw() })
+}
+
 fn main() -> eframe::Result {
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("api-man")
         .with_app_id("api-man")
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([900.0, 600.0]);
+    if let Some(icon) = icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions { viewport, persist_window: true, ..Default::default() };
     eframe::run_native("api-man", options, Box::new(|cc| Ok(Box::new(ApiMan::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_icon_loads() {
+        let icon = super::icon().expect("the bundled icon decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }

@@ -348,6 +348,8 @@ fn every_plus_and_folder_button_works_with_a_real_click() {
 fn leave_dialog_buttons_cancel_save_and_discard() {
     let fx = fixture("http://localhost:1");
     let mut h = harness(&fx.root);
+    // With auto-save on, leaving saves instead of asking.
+    h.state_mut().prefs.auto_save = false;
     let me = id_of(&h, "Who am I");
     click(&mut h, Role::TreeItem, "Who am I");
     h.state_mut().ws.as_mut().unwrap().drafts.get_mut(&me).unwrap().url = "https://edited".into();
@@ -437,4 +439,59 @@ fn palette_new_request_goes_next_to_the_open_request_like_ctrl_n() {
     h.key_press(Key::Enter);
     step(&mut h);
     assert!(matches!(&h.state().modal, Some(crate::app::Modal::Prompt { then: crate::app::PromptThen::NewRequest(dir), .. }) if *dir == users));
+}
+
+#[test]
+fn ctrl_f_finds_in_the_response_body() {
+    let base = crate::e2e::serve();
+    let fx = fixture(&base);
+    let mut h = harness(&fx.root);
+    let me = id_of(&h, "Who am I");
+    click(&mut h, Role::TreeItem, "Who am I");
+    step(&mut h);
+    // No token yet: {"error": "unauthorized"}.
+    click(&mut h, Role::Button, "Send");
+    wait_for(&mut h, "me", |a| a.ws.as_ref().unwrap().results.contains_key(&me));
+    step(&mut h);
+    let find = |h: &Harness<'_, App>| (h.state().ws.as_ref().unwrap().ui.find.open, h.state().ws.as_ref().unwrap().ui.find.current);
+    let field = crate::ui::response::find_field_id();
+
+    // Ctrl+F opens the bar with the field focused; matches ignore case.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    step(&mut h);
+    assert!(h.ctx.memory(|m| m.has_focus(field)), "the field takes focus");
+    h.event(egui::Event::Text("OR".into()));
+    step(&mut h);
+    assert_eq!(h.state().ws.as_ref().unwrap().ui.find.matches.len(), 2, "error, unauthorized");
+    h.get_by_label("1 of 2");
+
+    // Enter goes forward, Shift+Enter back, and the field keeps focus.
+    h.key_press(Key::Enter);
+    step(&mut h);
+    assert_eq!(find(&h), (true, 1));
+    assert!(h.ctx.memory(|m| m.has_focus(field)));
+    h.get_by_label("2 of 2");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    step(&mut h);
+    assert_eq!(find(&h), (true, 0));
+
+    // Esc closes it; the toolbar button opens it again, and the arrows step.
+    h.key_press(Key::Escape);
+    step(&mut h);
+    assert!(!find(&h).0);
+    assert!(h.query_by_label("1 of 2").is_none());
+    click(&mut h, Role::Button, &crate::widgets::shortcut("Find (Ctrl+F)"));
+    assert!(find(&h).0);
+    click(&mut h, Role::Button, "Next match (Enter)");
+    assert_eq!(find(&h), (true, 1));
+    click(&mut h, Role::Button, "Close find (Esc)");
+    assert!(!find(&h).0);
+
+    // A query that isn't there says so.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    step(&mut h);
+    h.event(egui::Event::Text("zzz".into()));
+    step(&mut h);
+    assert_eq!(h.state().ws.as_ref().unwrap().ui.find.query, "zzz", "reopening selects the old query, so typing replaces it");
+    h.get_by_label("No matches");
 }

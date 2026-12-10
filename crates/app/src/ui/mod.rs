@@ -103,6 +103,9 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
     } else if pressed(Modifiers::CTRL, Key::Tab) {
         app.act(Action::NextTab(1));
     }
+    if pressed(cmd, Key::F) {
+        app.act(Action::FindInResponse);
+    }
     if pressed(cmd, Key::L)
         && let Some(id) = active.filter(|id| id != RUNNER_TAB) {
             ctx.memory_mut(|m| m.request_focus(request::url_id(&id)));
@@ -296,6 +299,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+N", "New request"),
     ("Ctrl+W", "Close the tab"),
     ("Ctrl+L", "Focus the URL"),
+    ("Ctrl+F", "Find in the response"),
     ("Ctrl+E", "Manage environments"),
     ("Ctrl+Shift+C", "Generate code"),
     ("Ctrl+Shift+Enter", "Run the collection"),

@@ -6,8 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, CornerRadius, Galley, Id, Pos2, Stroke, TextBuffer, TextEdit, Ui, vec2};
+use std::ops::Range;
+
+use egui::text::{ByteIndex, CCursor, LayoutJob, LayoutSection, TextFormat};
+use egui::{Color32, CornerRadius, Galley, Id, Pos2, Rect, Stroke, TextBuffer, TextEdit, Ui, vec2};
 
 use crate::theme::{self, Palette};
 
@@ -271,6 +273,39 @@ pub fn layout_job(text: &str, lang: Lang, p: &Palette, size: f32) -> LayoutJob {
     job
 }
 
+/// Splits `sections` so the byte ranges in `marks` (sorted, not
+/// overlapping) get a `fill` behind them. Ranges that don't fit `text` are
+/// skipped rather than trusted.
+pub fn mark_sections(text: &str, sections: Vec<LayoutSection>, marks: &[Range<usize>], fill: Color32) -> Vec<LayoutSection> {
+    let mut out = Vec::with_capacity(sections.len() + 2 * marks.len());
+    let fits = |r: &&Range<usize>| r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end);
+    let mut marks = marks.iter().filter(fits).peekable();
+    for section in sections {
+        let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
+        let mut at = start;
+        while at < end {
+            while marks.next_if(|r| r.end <= at).is_some() {}
+            let (to, marked) = match marks.peek() {
+                Some(r) if r.start <= at => (r.end.min(end), true),
+                Some(r) => (r.start.min(end), false),
+                None => (end, false),
+            };
+            let mut format = section.format.clone();
+            if marked {
+                format.background = fill;
+            }
+            out.push(LayoutSection {
+                leading_space: if at == start { section.leading_space } else { 0.0 },
+                wrap_indent: section.wrap_indent,
+                byte_range: ByteIndex(at)..ByteIndex(to),
+                format,
+            });
+            at = to;
+        }
+    }
+    out
+}
+
 /// Remembers recent layouts so a body is tokenized once, not every frame.
 #[derive(Default, Clone)]
 struct HighlightCache {
@@ -317,11 +352,41 @@ pub struct EditorOptions<'h> {
     pub height: Option<f32>,
     pub hint: &'h str,
     pub font_size: f32,
+    /// Byte ranges to mark, sorted and not overlapping: search matches.
+    pub marks: &'h [Range<usize>],
+    /// One match to outline, in characters.
+    pub current: Option<Range<usize>>,
+    /// Scroll so `current` is in view.
+    pub reveal: bool,
 }
 
 impl Default for EditorOptions<'_> {
     fn default() -> Self {
-        EditorOptions { lang: Lang::Plain, wrap: true, highlight: true, line_numbers: true, height: None, hint: "", font_size: 12.5 }
+        EditorOptions {
+            lang: Lang::Plain,
+            wrap: true,
+            highlight: true,
+            line_numbers: true,
+            height: None,
+            hint: "",
+            font_size: 12.5,
+            marks: &[],
+            current: None,
+            reveal: false,
+        }
+    }
+}
+
+/// Where the characters `chars` are drawn, relative to the galley: one
+/// rectangle, cut at the end of its first row if it wraps.
+fn span_rect(galley: &Galley, chars: &Range<usize>) -> Rect {
+    let start = galley.pos_from_cursor(CCursor::new(chars.start));
+    let end = galley.pos_from_cursor(CCursor::new(chars.end));
+    if (end.center().y - start.center().y).abs() < start.height() / 2.0 {
+        Rect::from_min_max(start.min, end.max)
+    } else {
+        let row_end = galley.rows.iter().map(|r| r.rect()).find(|r| r.contains(start.center())).map_or(start.max.x, |r| r.max.x);
+        Rect::from_min_max(start.min, Pos2::new(row_end.max(start.max.x), start.max.y))
     }
 }
 
@@ -364,6 +429,7 @@ pub fn show(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: 
     let size = opts.font_size;
     let lang = if opts.highlight { opts.lang } else { Lang::Plain };
     let wrap = opts.wrap;
+    let marks = opts.marks;
 
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, wrap_width: f32| {
         let text = buf.as_str();
@@ -374,6 +440,9 @@ pub fn show(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: 
         };
         let mut job = (*job).clone();
         job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+        if !marks.is_empty() {
+            job.sections = mark_sections(text, std::mem::take(&mut job.sections), marks, p.mark);
+        }
         ui.fonts_mut(|f| f.layout_job(job))
     };
 
@@ -409,6 +478,13 @@ pub fn show(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, text: 
                     p.inset,
                 );
                 paint_line_numbers(ui, &output.galley, output.galley_pos, rect.left(), gutter - 4.0, size, &p);
+            }
+            if let Some(chars) = &opts.current {
+                let rect = span_rect(&output.galley, chars).translate(output.galley_pos.to_vec2()).expand(1.5);
+                ui.painter().rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.5, p.amber), egui::StrokeKind::Outside);
+                if opts.reveal {
+                    ui.scroll_to_rect(rect.expand(24.0), Some(egui::Align::Center));
+                }
             }
             response = Some(output.response.response);
         });
@@ -482,5 +558,44 @@ mod tests {
         assert!(k.contains(&("id", Tok::Attr)));
         assert!(k.contains(&("\"1\"", Tok::Str)));
         assert!(k.contains(&("Ada", Tok::Plain)));
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    fn spans(text: &str, sections: &[LayoutSection]) -> Vec<(String, bool)> {
+        sections.iter().map(|s| (text[s.byte_range.start.0..s.byte_range.end.0].to_string(), s.format.background == Color32::RED)).collect()
+    }
+
+    fn section(range: Range<usize>, color: Color32) -> LayoutSection {
+        LayoutSection::new(ByteIndex(range.start)..ByteIndex(range.end), TextFormat { color, ..Default::default() })
+    }
+
+    #[test]
+    fn marks_split_sections_and_keep_their_colours() {
+        let text = "{\"key\": \"value\"}";
+        // Tokens as the highlighter would colour them: `{`, `"key"`, `: `, `"value"`, `}`.
+        let sections = vec![section(0..1, Color32::GRAY), section(1..6, Color32::BLUE), section(6..8, Color32::GRAY), section(8..15, Color32::GREEN), section(15..16, Color32::GRAY)];
+        // "ey" inside the key, and `": "` across three tokens.
+        let out = mark_sections(text, sections, &[3..5, 5..9], Color32::RED);
+        assert_eq!(
+            spans(text, &out),
+            [("{", false), ("\"k", false), ("ey", true), ("\"", true), (": ", true), ("\"", true), ("value\"", false), ("}", false)]
+                .map(|(s, m)| (s.to_string(), m))
+        );
+        assert_eq!(out[6].format.color, Color32::GREEN, "the colour stays");
+        assert_eq!(out.iter().map(|s| s.byte_range.end.0 - s.byte_range.start.0).sum::<usize>(), text.len(), "covers the text exactly");
+    }
+
+    #[test]
+    fn marks_that_dont_fit_are_skipped() {
+        let text = "é ok";
+        let sections = vec![section(0..text.len(), Color32::GRAY)];
+        let out = mark_sections(text, sections, &[1..2, 3..5, 4..99], Color32::RED);
+        assert_eq!(spans(text, &out), [("é ", false), ("ok", true)].map(|(s, m)| (s.to_string(), m)));
+        let past_the_end = 0..1;
+        assert!(mark_sections("", vec![], std::slice::from_ref(&past_the_end), Color32::RED).is_empty());
     }
 }
