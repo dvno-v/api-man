@@ -150,6 +150,27 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
 }
 
 #[test]
+fn pasting_an_encoded_query_moves_the_secret_before_focus_changes() {
+    let fx = fixture("http://localhost:1");
+    let mut h = harness(&fx.root);
+    h.state_mut().prefs.auto_save = false;
+    let me = id_of(&h, "Who am I");
+    click(&mut h, Role::TreeItem, "Who am I");
+    step(&mut h);
+    h.ctx.memory_mut(|m| m.request_focus(crate::ui::request::url_id(&me)));
+    step(&mut h);
+    h.event(egui::Event::Paste("?api_key=dummy%2Bvalue&limit=2".into()));
+    step(&mut h);
+    let ws = h.state().ws.as_ref().unwrap();
+    let request = &ws.drafts[&me];
+    assert!(!serde_json::to_string(request).unwrap().contains("dummy"));
+    assert_eq!(request.params[1], KeyValue::new("limit", "2"));
+    assert!(ws.collection.variables.iter().any(|r| r.secret && r.value == "dummy+value"));
+    let sent = apiman_core::http::build_request(request, &ws.collection, &ws.scopes().flatten(), &Default::default()).unwrap();
+    assert!(sent.url.ends_with("?api_key=dummy%2Bvalue&limit=2"));
+}
+
+#[test]
 fn typing_edits_the_url_params_and_method() {
     let fx = fixture("http://localhost:1");
     let mut h = harness(&fx.root);

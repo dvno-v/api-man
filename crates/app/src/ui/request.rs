@@ -70,6 +70,12 @@ pub fn show(app: &mut App, ui: &mut Ui, id: &str) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 18, right: right_margin, top: 0, bottom: 10 }))
         .show(ui, |ui| tabs(app, ui, id, &lookup));
+    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
+        && let Some(ws) = &mut app.ws
+        && ws.is_dirty(id)
+    {
+        ws.protect_draft(id);
+    }
 }
 
 fn header(app: &mut App, ui: &mut Ui, id: &str, p: &Palette) {
@@ -260,7 +266,8 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
             actions.push(Action::ImportCurl(id.to_string(), command));
         }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if enter {
+        let pasted = response.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        if enter || pasted {
             move_query_to_params(draft);
         } else if response.lost_focus() {
             // Not now: the press that took focus is still landing, and new

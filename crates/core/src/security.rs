@@ -54,7 +54,11 @@ pub fn parse_origin(value: &str) -> Option<String> {
 
 pub fn fingerprint(data: &impl Serialize) -> String {
     use base64::Engine;
-    let bytes = serde_json::to_vec(data).expect("serializable security snapshot");
+    // An unrepresentable path (e.g. non-UTF-8 on Unix) must never make
+    // two different confirmation snapshots look the same.
+    let Ok(bytes) = serde_json::to_vec(data) else {
+        return uuid::Uuid::new_v4().to_string();
+    };
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 

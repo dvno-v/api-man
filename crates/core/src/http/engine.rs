@@ -138,14 +138,14 @@ impl Engine {
             }
 
         // Keep the gate on every redirect, including 307/308 body replays.
-        let mut restricted = settings.access.require_origin || sent.credential_query.is_some()
+        let mut restricted = settings.access.require_origin || sent.private_url || sent.private_body || sent.credential_query.is_some()
             || !sent.credential_headers.is_empty();
         let mut current = sent.clone();
         let mut redirects = Vec::new();
         let mut hops = 0u32;
 
         loop {
-            let url = Url::parse(&current.url).map_err(|_| RequestError(format!("Not a valid URL: {}", current.url)))?;
+            let url = Url::parse(&current.url).map_err(|_| RequestError("Not a valid URL".into()))?;
             restricted |= current.headers.iter().any(|(name, _)| crate::credentials::sensitive(name))
                 || url.query_pairs().any(|(name, _)| crate::credentials::sensitive(&name))
                 || !url.username().is_empty() || url.password().is_some();

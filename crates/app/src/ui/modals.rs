@@ -702,12 +702,10 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
     if dismissed { Outcome::Close } else { Outcome::Keep }
 }
 
-/// What a snippet is built from. Building reads upload files from disk, so
-/// the snippet is rebuilt when one of these changes, not every frame.
+/// What a snippet is built from. The preview never opens an upload file.
 #[derive(Clone, PartialEq)]
 struct SnippetKey {
     lang: SnippetLang,
-    allowed: Vec<std::path::PathBuf>,
     draft: apiman_core::RequestNode,
     vars: apiman_core::VarMap,
     headers: Vec<KeyValue>,
@@ -730,12 +728,10 @@ pub(crate) fn snippet_code(
     ws: &Workspace,
     draft: &apiman_core::RequestNode,
     lang: SnippetLang,
-    allowed: &[std::path::PathBuf],
 ) -> Result<String, String> {
     let ancestors = ws.collection.ancestors(&draft.id);
     let key = SnippetKey {
         lang,
-        allowed: allowed.to_vec(),
         draft: draft.clone(),
         vars: ws.display_vars(),
         headers: ws.collection.headers.clone(),
@@ -747,8 +743,11 @@ pub(crate) fn snippet_code(
     if let Some(code) = cached {
         return code;
     }
-    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()), allowed_files: key.allowed.clone() };
+    let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()), ..Default::default() };
     let mut safe = draft.clone();
+    if safe.body.uploads_file() {
+        safe.body = apiman_core::Body::text(apiman_core::BodyType::Text, "[upload omitted]");
+    }
     let mut vars = key.vars.clone();
     let mut extracted = Vec::new();
     apiman_core::credentials::protect_request(&mut safe, &mut extracted);
@@ -768,9 +767,8 @@ pub(crate) fn snippet_code(
 fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLang) -> Outcome {
     let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
     let Some(draft) = ws.drafts.get(request_id) else { return Outcome::Close };
-    let allowed = &app.settings().allowed_files;
     let mut copy = None;
-    let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Credentials are masked. Replace placeholders before running. Scripts are skipped.", 720.0, |ui| {
+    let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Credentials are masked. Uploads and scripts are omitted. Replace placeholders before running.", 720.0, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for option in SnippetLang::ALL {
@@ -780,7 +778,7 @@ fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLan
             }
         });
         ui.add_space(10.0);
-        match snippet_code(ctx, ws, draft, *lang, allowed) {
+        match snippet_code(ctx, ws, draft, *lang) {
             Ok(code) => {
                 let mut view: &str = &code;
                 let highlight = if matches!(lang, SnippetLang::Fetch) { Lang::JavaScript } else { Lang::Plain };

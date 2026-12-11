@@ -352,6 +352,35 @@ impl Workspace {
         self.environments.iter().find(|e| e.name == self.active_env)
     }
 
+    /// Keep a variable private as soon as a draft starts using it for auth.
+    fn credential_names(&self) -> std::collections::BTreeSet<String> {
+        let mut names = credentials::credential_names(&self.collection);
+        for draft in self.drafts.values() {
+            credentials::request_names(draft, &mut names);
+        }
+        names
+    }
+
+    pub fn protect_draft(&mut self, id: &str) {
+        let Some(draft) = self.drafts.get_mut(id) else { return };
+        let mut names = std::collections::BTreeSet::new();
+        credentials::request_names(draft, &mut names);
+        let vars = &mut self.collection.variables;
+        let before = vars.len();
+        credentials::protect_request(draft, vars);
+        let needs_marking = |rows: &[KeyValue]| rows.iter().any(|r| !r.secret && names.contains(&r.name));
+        if vars.len() != before || needs_marking(vars) {
+            credentials::mark_references(vars, &names);
+            self.meta_save_at = Some(Instant::now());
+        }
+        for env in &mut self.environments {
+            if needs_marking(&env.values) {
+                credentials::mark_references(&mut env.values, &names);
+                self.env_save_at = Some(Instant::now());
+            }
+        }
+    }
+
     /// The scopes a send would use right now.
     pub fn scopes(&self) -> VariableScopes {
         VariableScopes {
@@ -747,8 +776,8 @@ impl App {
         // A failed write stays pending, so a reload doesn't swap the edits for
         // what is on disk; it is retried, and reported once per failure.
         if ws.meta_save_at.is_some_and(|t| t <= now) {
+            let names = ws.credential_names();
             let c = &mut ws.collection;
-            let names = credentials::credential_names(c);
             credentials::mark_references(&mut c.variables, &names);
             credentials::protect_auth(&mut c.auth, &mut c.variables);
             credentials::protect_rows(&mut c.headers, &mut c.variables);
@@ -767,7 +796,7 @@ impl App {
             }
         }
         if ws.env_save_at.is_some_and(|t| t <= now) {
-            let names = credentials::credential_names(&ws.collection);
+            let names = ws.credential_names();
             for env in &mut ws.environments {
                 credentials::mark_references(&mut env.values, &names);
             }
@@ -1619,19 +1648,15 @@ impl App {
                 }
             }
             Action::ImportCurl(id, command) => match codegen::parse_curl(&command) {
-                Ok(mut parsed) => {
+                Ok(parsed) => {
                     if let Some(ws) = self.ws.as_mut() && let Some(draft) = ws.drafts.get_mut(&id) {
-                        let before = ws.collection.variables.len();
-                        credentials::protect_request(&mut parsed, &mut ws.collection.variables);
-                        if ws.collection.variables.len() != before {
-                            ws.meta_save_at = Some(Instant::now());
-                        }
                         draft.method = parsed.method;
                         draft.url = parsed.url;
                         draft.params = parsed.params;
                         draft.headers = parsed.headers;
                         draft.body = parsed.body;
                         draft.auth = parsed.auth;
+                        ws.protect_draft(&id);
                         let next = if self.prefs.auto_save { "Review it." } else { "Review it, then save." };
                         self.toast(ToastKind::Success, "Imported the cURL command", next);
                     }
@@ -1722,14 +1747,14 @@ impl App {
     /// changed. Returns the request's id afterwards.
     fn write_request(&mut self, id: &str) -> Result<String, String> {
         let Some(ws) = self.ws.as_mut() else { return Ok(id.to_string()) };
-        let Some(draft) = ws.drafts.get_mut(id) else { return Ok(id.to_string()) };
-        let before = ws.collection.variables.len();
-        credentials::protect_request(draft, &mut ws.collection.variables);
-        let draft = draft.clone();
-        if before != ws.collection.variables.len() || ws.meta_save_at.is_some() {
-            ws.meta_save_at = Some(Instant::now());
-            self.flush_settings(Instant::now());
-            if self.ws.as_ref().is_some_and(|ws| ws.meta_save_failed) {
+        ws.protect_draft(id);
+        let Some(draft) = ws.drafts.get(id).cloned() else { return Ok(id.to_string()) };
+        if ws.meta_save_at.is_some() || ws.env_save_at.is_some() {
+            let now = Instant::now();
+            ws.meta_save_at = ws.meta_save_at.map(|_| now);
+            ws.env_save_at = ws.env_save_at.map(|_| now);
+            self.flush_settings(now);
+            if self.ws.as_ref().is_some_and(|ws| ws.meta_save_failed || ws.env_save_failed) {
                 return Err("Secure collection save failed. The request remains unsaved.".into());
             }
         }

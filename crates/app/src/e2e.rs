@@ -512,7 +512,7 @@ fn the_cached_snippet_follows_the_request_and_variables() {
     let ctx = app.ctx.clone();
     let code = |app: &App, lang| {
         let ws = app.ws.as_ref().unwrap();
-        crate::ui::modals::snippet_code(&ctx, ws, &ws.drafts[&id], lang, &[]).unwrap()
+        crate::ui::modals::snippet_code(&ctx, ws, &ws.drafts[&id], lang).unwrap()
     };
     app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = "{{base_url}}/a".into();
     assert!(code(&app, SnippetLang::Curl).contains("http://one.test/a"));
@@ -521,6 +521,10 @@ fn the_cached_snippet_follows_the_request_and_variables() {
     app.ws.as_mut().unwrap().runtime.insert("base_url".into(), "http://two.test".into());
     assert!(code(&app, SnippetLang::Curl).contains("http://two.test/b"), "a variable change rebuilds it");
     assert!(code(&app, SnippetLang::PythonRequests).contains("requests"), "so does the language");
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().body = Body {
+        kind: BodyType::Binary, file: "does-not-exist.txt".into(), ..Default::default()
+    };
+    assert!(code(&app, SnippetLang::Curl).contains("[upload omitted]"));
 }
 
 #[test]
@@ -779,7 +783,7 @@ fn paste_protects_before_autosave_and_masks_previews_and_clipboard() {
     r.headers.push(KeyValue::new("X-Example", "{{hidden}}"));
     assert_eq!(ws.var_lookup().values["hidden"], apiman_core::credentials::MASK);
     for lang in apiman_core::codegen::SnippetLang::ALL {
-        let snippet = crate::ui::modals::snippet_code(&app.ctx, ws, &ws.drafts[&id], lang, &[]).unwrap();
+        let snippet = crate::ui::modals::snippet_code(&app.ctx, ws, &ws.drafts[&id], lang).unwrap();
         assert!(!snippet.contains("dummy-"), "{snippet}");
     }
     let ctx = app.ctx.clone();

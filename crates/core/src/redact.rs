@@ -136,11 +136,15 @@ impl Redactor {
     }
 
     pub fn sent(&self, sent: &mut SentRequest) {
-        sent.url = self.url(&sent.url, sent.credential_query.as_deref());
+        sent.url = if sent.private_url { MASK.into() } else { self.url(&sent.url, sent.credential_query.as_deref()) };
         self.headers(&mut sent.headers, &sent.credential_headers);
         let ct = sent.header("content-type").unwrap_or("").to_string();
         if let Some(body) = &mut sent.body {
-            self.body(body, &ct);
+            if sent.private_body {
+                *body = Arc::new(MASK.as_bytes().to_vec());
+            } else {
+                self.body(body, &ct);
+            }
         }
     }
 

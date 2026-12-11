@@ -83,7 +83,8 @@ pub fn map_url(url: &str, query_key: Option<&str>, mut replace: impl FnMut(&str)
     while let Some(i) = tail.find(['?', '&', '#']) {
         out.push_str(&tail[..=i]);
         tail = &tail[i + 1..];
-        let end = tail.find(['&', '#', '?']).unwrap_or(tail.len());
+        // A question mark inside a query value belongs to the value.
+        let end = tail.find(['&', '#']).unwrap_or(tail.len());
         let pair = &tail[..end];
         if let Some((key, value)) = pair.split_once('=')
             && {
@@ -149,19 +150,40 @@ pub fn protect_request(request: &mut RequestNode, vars: &mut Vec<KeyValue>) {
     }
 }
 
+fn auth_names(auth: &Auth, names: &mut BTreeSet<String>) {
+    for value in [&auth.value, &auth.token, &auth.password] {
+        names.extend(template::referenced_names(value));
+    }
+}
+
+fn row_names(rows: &[KeyValue], names: &mut BTreeSet<String>) {
+    for row in rows.iter().filter(|r| r.secret || sensitive(&r.name)) {
+        names.extend(template::referenced_names(&row.value));
+    }
+}
+
+pub fn request_names(r: &RequestNode, names: &mut BTreeSet<String>) {
+    auth_names(&r.auth, names);
+    row_names(&r.params, names);
+    row_names(&r.headers, names);
+    row_names(&r.body.fields, names);
+    let mut collect = |raw: &str| {
+        names.extend(template::referenced_names(raw));
+        String::new()
+    };
+    if r.url.contains("{{") {
+        map_url(&r.url, None, &mut collect);
+    }
+    for text in [&r.body.text, &r.body.variables] {
+        if text.contains("{{") && text.trim_start().starts_with(['{', '[']) {
+            map_json(text, &mut collect);
+        }
+    }
+}
+
 /// A Postman variable named e.g. "value1" can still be the password. Infer
 /// this from its use even when the source export omitted the secret flag.
 pub fn credential_names(collection: &Collection) -> BTreeSet<String> {
-    fn auth_names(auth: &Auth, names: &mut BTreeSet<String>) {
-        for value in [&auth.value, &auth.token, &auth.password] {
-            names.extend(template::referenced_names(value));
-        }
-    }
-    fn row_names(rows: &[KeyValue], names: &mut BTreeSet<String>) {
-        for row in rows.iter().filter(|r| r.secret || sensitive(&r.name)) {
-            names.extend(template::referenced_names(&row.value));
-        }
-    }
     fn walk(nodes: &[TreeNode], names: &mut BTreeSet<String>) {
         for node in nodes {
             match node {
@@ -169,12 +191,7 @@ pub fn credential_names(collection: &Collection) -> BTreeSet<String> {
                     auth_names(&f.auth, names);
                     walk(&f.children, names);
                 }
-                TreeNode::Request(r) => {
-                    auth_names(&r.auth, names);
-                    row_names(&r.params, names);
-                    row_names(&r.headers, names);
-                    row_names(&r.body.fields, names);
-                }
+                TreeNode::Request(r) => request_names(r, names),
             }
         }
     }
@@ -216,6 +233,51 @@ pub fn protect_collection(collection: &mut Collection) {
 mod tests {
     use super::*;
     use crate::{codegen, http, postman, rows_to_map, store};
+
+    #[test]
+    fn export_protects_references_in_json_and_urls() {
+        let r = RequestNode {
+            url: "https://api.test/path?api_key={{one}}&token=dummy?other".into(),
+            body: crate::Body::text(crate::BodyType::Json, r#"{"password":"{{two}}"}"#),
+            ..Default::default()
+        };
+        let c = Collection {
+            variables: vec![KeyValue::new("one", "dummy-one"), KeyValue::new("two", "dummy-two")],
+            children: vec![TreeNode::Request(r)],
+            ..Default::default()
+        };
+        let export = postman::export_collection(&c);
+        assert!(!export.contains("dummy") && !export.contains("?other"), "{export}");
+    }
+
+    #[test]
+    fn standalone_snippets_hide_uploads_and_custom_secret_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("photo"), b"dummy-upload\xff").unwrap();
+        let c = Collection {
+            root_dir: dir.path().into(),
+            variables: vec![KeyValue::new("private", "dummy-value").secret()],
+            ..Default::default()
+        };
+        let file = KeyValue { file: true, ..KeyValue::new("photo", "photo") };
+        for body in [
+            crate::Body::fields(crate::BodyType::Form, vec![file, KeyValue::new("password", "dummy-password")]),
+            crate::Body::text(crate::BodyType::Text, "value={{private}}"),
+        ] {
+            let r = RequestNode {
+                url: "https://api.test/{{private}}".into(),
+                headers: vec![KeyValue::new("Custom", "{{private}}")],
+                body,
+                ..Default::default()
+            };
+            let sent = http::build_request(&r, &c, &rows_to_map(&c.variables), &Default::default()).unwrap();
+            assert!(sent.body_text().unwrap().contains("dummy-"));
+            for lang in codegen::SnippetLang::ALL {
+                let snippet = codegen::snippet(lang, &sent);
+                assert!(!snippet.contains("dummy-"), "{snippet}");
+            }
+        }
+    }
 
     #[test]
     fn curl_to_disk_to_wire_and_export() {

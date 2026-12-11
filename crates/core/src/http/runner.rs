@@ -196,7 +196,7 @@ pub async fn run_request(
     let mut extracted = Vec::new();
     credentials::protect_request(&mut request.clone(), &mut extracted);
     redactor.rows(&extracted);
-    let uploads = request.body.kind == crate::BodyType::Binary || request.body.fields.iter().any(|f| f.enabled && f.file);
+    let uploads = request.body.uploads_file();
     settings.access.require_origin |= !extracted.is_empty() || !scopes.secrets.is_empty()
         || uploads || vars.keys().any(|k| credentials::sensitive(k))
         || (has_scripts(request, collection) && settings.access.script_secrets);
@@ -271,7 +271,7 @@ async fn execute_request(
     // Pre-request scripts may introduce credentials or switch to an upload.
     let mut settings = settings.clone();
     settings.access.require_origin |= scopes.runtime.keys().any(|k| credentials::sensitive(k))
-        || request.body.kind == crate::BodyType::Binary || request.body.fields.iter().any(|f| f.enabled && f.file);
+        || request.body.uploads_file();
     let settings = &settings;
     let response = engine.execute(&mut sent, settings).await;
     result.sent = Some(sent.clone());

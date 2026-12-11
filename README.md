@@ -291,7 +291,8 @@ files are excluded. Review file paths before sending an unfamiliar request.
 
 The Sent pane, generated code, clipboard actions, response text, logs and test output mask
 recognized credentials or known secret values. Saving a displayed text response saves the
-masked copy. Replace placeholders before using a snippet. Explicitly revealing a field shows
+masked copy. Snippets skip upload files and the Sent pane hides upload bodies.
+Replace placeholders before using a snippet. Explicitly revealing a field shows
 its value. Detection is heuristic. Arbitrary literals in scripts, documentation, custom
 formats, transformed secrets and binary data may escape recognition. Review diffs and
 exports before sharing them. Avoid embedding secrets in scripts or request descriptions.

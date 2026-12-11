@@ -281,6 +281,10 @@ pub struct Body {
 }
 
 impl Body {
+    pub fn uploads_file(&self) -> bool {
+        self.kind == BodyType::Binary || self.kind == BodyType::Form && self.fields.iter().any(|f| f.enabled && f.file)
+    }
+
     pub fn none() -> Self {
         Body::default()
     }
@@ -624,6 +628,11 @@ pub struct SentRequest {
     pub credential_headers: Vec<String>,
     #[serde(default)]
     pub credential_query: Option<String>,
+    /// Omit uploads and unstructured credentials from presentation copies.
+    #[serde(default)]
+    pub private_body: bool,
+    #[serde(default)]
+    pub private_url: bool,
 }
 
 impl SentRequest {

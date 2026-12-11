@@ -402,7 +402,7 @@ pub fn build_request(
         return Err(BuildError(format!("URL has unresolved variable{plural}: {}", names.join(", "))));
     }
 
-    let mut url = Url::parse(&with_scheme(&raw_url)).map_err(|_| BuildError(format!("Not a valid URL: {raw_url}")))?;
+    let mut url = Url::parse(&with_scheme(&raw_url)).map_err(|_| BuildError("Not a valid URL".into()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(BuildError(format!("Unsupported scheme \u{201c}{}\u{201d}; use http or https", url.scheme())));
     }
@@ -434,13 +434,41 @@ pub fn build_request(
         headers.set("User-Agent", USER_AGENT);
     }
 
+    // Keep the sensitivity of custom fields when the built request is
+    // passed directly to a snippet generator without the original scopes.
+    let private = |text: &str| crate::template::tokens(text).iter().any(|t| {
+        crate::credentials::sensitive(&t.name) || collection.variables.iter().any(|v| v.secret && v.name == t.name)
+    });
+    let private_row = |r: &KeyValue| r.enabled && (r.secret || private(&r.value));
+    let mut credential_headers: Vec<_> = credential.into_iter().collect();
+    for row in collection.headers.iter().chain(&request.headers).filter(|r| private_row(r)) {
+        credential_headers.push(interpolate(&row.name, vars));
+    }
+    let private_url = private(&crate::credentials::map_url(&request.url, None, |_| String::new()))
+        || request.params.iter().any(|r| private_row(r) && !crate::credentials::sensitive(&r.name));
+    let private_body = request.body.uploads_file() || if request.body.kind.uses_fields() {
+        request.body.fields.iter().any(|r| private_row(r)
+            || request.body.kind == BodyType::Form && r.enabled && crate::credentials::sensitive(&r.name))
+    } else {
+        [&request.body.text, &request.body.variables].iter().any(|text| {
+            if !text.contains("{{") { return false; }
+            // JSON credential fields are already masked individually.
+            if text.trim_start().starts_with(['{', '[']) {
+                private(&crate::credentials::map_json(text, |_| String::new()))
+            } else {
+                private(text)
+            }
+        })
+    };
     Ok(SentRequest {
         method: request.method.as_str().to_string(),
         url: url.to_string(),
         headers: headers.0,
         body: body.map(Arc::new),
-        credential_headers: credential.into_iter().collect(),
+        credential_headers,
         credential_query,
+        private_body,
+        private_url,
     })
 }
 
