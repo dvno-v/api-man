@@ -2,9 +2,14 @@ name: Release checks
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+concurrency:
+  group: release-checks-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +49,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Install cargo-audit with patched, pinned dependencies
+        run: sh scripts/install-ci-audit.sh
       - run: cargo audit --deny yanked --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
