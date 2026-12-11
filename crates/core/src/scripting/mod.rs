@@ -402,7 +402,8 @@ impl Budget {
             self.timers_ran_out.set(true);
             return false;
         }
-        let until = Instant::now() + wait;
+        let started = Instant::now();
+        let until = started + wait;
         while Instant::now() < until {
             self.beat();
             if self.cancelled() {
@@ -410,8 +411,11 @@ impl Budget {
             }
             std::thread::sleep((until - Instant::now()).min(Duration::from_millis(20)));
         }
-        self.waited.set(self.waited.get() + wait);
-        self.extend(wait);
+        // A busy system can wake us substantially later than requested.
+        // Charge all of that time to the timer limit, not the JS deadline.
+        let slept = started.elapsed();
+        self.waited.set(self.waited.get() + slept);
+        self.extend(slept);
         true
     }
 }

@@ -773,13 +773,15 @@ fn set_timeout_waits_for_real_time() {
 
 #[test]
 fn waiting_on_a_timer_is_not_running_time() {
+    // Leave room for interpreter startup on shared CI runners. The timer
+    // must still exceed the entire JavaScript execution budget.
     let outcome = pre_request_with_timeout(
-        r#"await new Promise((done) => setTimeout(done, 300)); console.log("woke")"#,
+        r#"await new Promise((done) => setTimeout(done, 750)); console.log("woke")"#,
         &scopes(),
         &request(),
         &info(),
         None,
-        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(500),
     );
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.console[0].text, "woke");
