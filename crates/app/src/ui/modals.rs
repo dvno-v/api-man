@@ -897,10 +897,12 @@ fn session(app: &mut App, ctx: &Context, rows: &mut Vec<KeyValue>) -> Outcome {
     });
     if changed {
         ws.runtime = rows_to_map(rows);
+        ws.session_secrets = rows.iter().filter(|r| r.enabled && r.secret).map(|r| r.name.clone()).collect();
     }
     if clear {
         ws.runtime.clear();
         ws.hidden.clear();
+        ws.session_secrets.clear();
         rows.clear();
     }
     if dismissed { Outcome::Close } else { Outcome::Keep }

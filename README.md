@@ -261,6 +261,9 @@ The selection with no environment has its own settings.
    responses or extra HTTP calls through `pm.sendRequest`. Retry after granting permission.
    A change to executable code, including a Git reload or an unsaved edit, invalidates the
    approval. A running sequence uses the snapshot taken at its start.
+   Session variables that contain recognized login tokens stay masked when a script
+   copies them to another name. Sessions follow the environment file, so a new file
+   with the same display name cannot inherit the previous session.
 5. **Protect production.** Activate the environment and select **Protected environment**.
    Look for the red **PROTECTED** badge. POST, PUT, PATCH, DELETE, scripted requests and
    all folder and collection runs require confirmation. If the reviewed request or environment

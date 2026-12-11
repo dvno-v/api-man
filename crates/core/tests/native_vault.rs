@@ -16,7 +16,7 @@ fn native_credential_round_trip() {
         local: false,
     };
     store::save_environment(&env).unwrap();
-    let file = root.canonicalize().unwrap().join("environments/test.local.yaml");
+    let file = root.join("environments").canonicalize().unwrap().join("test.local.yaml");
     let account = URL_SAFE_NO_PAD.encode(Sha256::digest(file.as_os_str().as_encoded_bytes()));
     let entry = keyring::v1::Entry::new("api-man", &account).unwrap();
     assert_eq!(entry.get_secret().unwrap().len(), 32);

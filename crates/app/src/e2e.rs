@@ -646,6 +646,43 @@ fn each_environment_keeps_its_own_session_variables() {
 }
 
 #[test]
+fn session_aliases_keep_their_privacy_and_stay_with_the_environment_file() {
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = setup(dir.path(), &base);
+    app.apply(Action::CreateRequest(dir.path().into(), "Login".into()));
+    let id = find(&app, "Login").id;
+    let draft = app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap();
+    draft.url = "{{base_url}}/login".into();
+    draft.scripts.post = "pm.variables.set('alias', pm.response.json().token)".into();
+    trust_fixture(&mut app, &base);
+    app.apply(Action::Send(id.clone()));
+    wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    let ws = app.ws.as_mut().unwrap();
+    assert_eq!(ws.runtime["alias"], "abc123");
+    assert_eq!(ws.display_vars()["alias"], apiman_core::credentials::MASK);
+    let original = ws.active_environment().unwrap().file_path.clone();
+    ws.drafts.get_mut(&id).unwrap().scripts.post =
+        "pm.variables.set('seen', String(!!pm.variables.get('alias')))".into();
+    trust_fixture(&mut app, &base);
+    let profile = apiman_core::security::Profile { script_secrets: false, ..app.profile() };
+    app.apply(Action::SetProfile(app.ws.as_ref().unwrap().scope_key(), profile));
+    app.apply(Action::Send(id));
+    wait(&mut app, "restricted script", |a| a.ws.as_ref().unwrap().sending.is_empty());
+    assert_eq!(app.ws.as_ref().unwrap().runtime["seen"], "false");
+
+    // The label in untrusted YAML may stay the same as the file changes.
+    let replacement = original.with_file_name("other.yaml");
+    std::fs::rename(&original, &replacement).unwrap();
+    app.refresh();
+    let ws = app.ws.as_ref().unwrap();
+    assert_eq!(ws.active_env, "Local");
+    assert!(ws.runtime.is_empty());
+    assert!(ws.session_secrets.is_empty());
+    assert!(!app.execution_settings().access.scripts);
+}
+
+#[test]
 fn a_deleted_requests_send_doesnt_reach_a_new_one_at_its_path() {
     let base = serve();
     let dir = tempfile::tempdir().unwrap();

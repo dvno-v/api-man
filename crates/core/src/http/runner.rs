@@ -110,7 +110,7 @@ where
                 tokio::select! {
                     result = engine.execute(&mut sent, &settings) => result.map(|mut response| {
                         if !settings.access.script_secrets {
-                            Redactor::default().response(&mut response);
+                            Redactor::default().script_response(&mut response);
                         }
                         response
                     }).map_err(|e| e.0),
@@ -190,19 +190,26 @@ pub async fn run_request(
     }
     let mut settings = settings.clone();
     scopes.secrets.extend(collection.variables.iter().filter(|v| v.secret).map(|v| v.name.clone()));
+    credentials::request_names(request, &mut scopes.secrets);
     let mut redactor = Redactor::default();
-    let vars = scopes.flatten();
-    redactor.variables(&vars, &scopes.secrets);
+    redactor.scopes(scopes);
     let mut extracted = Vec::new();
     credentials::protect_request(&mut request.clone(), &mut extracted);
     redactor.rows(&extracted);
     let uploads = request.body.uploads_file();
     settings.access.require_origin |= !extracted.is_empty() || !scopes.secrets.is_empty()
-        || uploads || vars.keys().any(|k| credentials::sensitive(k))
+        || uploads || scopes.flatten().keys().any(|k| credentials::sensitive(k))
         || (has_scripts(request, collection) && settings.access.script_secrets);
     let mut outcome = execute_request(engine, request, collection, scopes, &settings, info).await;
-    redactor.variables(&scopes.flatten(), &scopes.secrets);
+    redactor.scopes(scopes);
     redactor.result(&mut outcome.result);
+    // A login script may put a response token in an arbitrary session
+    // variable. Keep its privacy if script permission is later withdrawn.
+    for (name, value) in &scopes.runtime {
+        if credentials::sensitive(name) || redactor.text(value) != *value {
+            scopes.secrets.insert(name.clone());
+        }
+    }
     outcome
 }
 
@@ -296,10 +303,10 @@ async fn execute_request(
             (stage.code.clone(), script_scopes(scopes, settings), sent.clone(), response.clone(), info.clone());
         if !settings.access.script_secrets {
             let mut redactor = Redactor::default();
-            redactor.variables(&scopes.flatten(), &scopes.secrets);
+            redactor.scopes(scopes);
             redactor.learn_sent(&sent);
             redactor.sent(&mut sent);
-            redactor.response(&mut response);
+            redactor.script_response(&mut response);
         }
         let outcome = run_script(engine, settings, move |hook| {
             scripting::run_post_response(&code, &asserts, &snapshot, &sent, &response, &info, Some(hook))

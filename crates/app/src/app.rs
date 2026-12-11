@@ -223,6 +223,7 @@ impl ImageCache {
 pub struct Session {
     pub runtime: VarMap,
     pub hidden: std::collections::BTreeSet<String>,
+    pub secrets: std::collections::BTreeSet<String>,
 }
 
 pub struct Workspace {
@@ -241,9 +242,8 @@ pub struct Workspace {
     /// Names scripts unset this session, hidden from every scope until set
     /// again or cleared in the Session variables dialog.
     pub hidden: std::collections::BTreeSet<String>,
-    /// The session variables of the environments not active, by name ("":
-    /// none). Each environment keeps its own: a token from logging in to
-    /// Staging must not be sent to Production after a switch.
+    pub session_secrets: std::collections::BTreeSet<String>,
+    /// Use the same file identity as HTTP settings, even after a Git reload.
     pub other_sessions: HashMap<String, Session>,
     pub tabs: Vec<String>,
     pub active: Option<String>,
@@ -282,25 +282,38 @@ impl Workspace {
         &self.collection.root_dir
     }
 
-    /// Moves everything kept under a request's id to its new id after its
-    /// file was renamed or moved: the tab, the drafts, the response, a send
-    /// in flight, and the runner's rows.
-    /// Makes `name` the active environment, putting the current session
-    /// variables away with the old one and bringing back the new one's.
-    pub fn switch_env(&mut self, name: &str) {
-        if self.active_env == name {
-            return;
+    fn take_session(&mut self) -> Session {
+        Session {
+            runtime: std::mem::take(&mut self.runtime),
+            hidden: std::mem::take(&mut self.hidden),
+            secrets: std::mem::take(&mut self.session_secrets),
         }
-        let old = std::mem::replace(&mut self.active_env, name.to_string());
-        let current = Session { runtime: std::mem::take(&mut self.runtime), hidden: std::mem::take(&mut self.hidden) };
+    }
+
+    fn restore_session(&mut self, session: Session) {
+        self.runtime = session.runtime;
+        self.hidden = session.hidden;
+        self.session_secrets = session.secrets;
+    }
+
+    fn switch_session(&mut self, old: String) {
+        let next_key = self.scope_key();
+        if old == next_key { return; }
+        let current = self.take_session();
         if !current.runtime.is_empty() || !current.hidden.is_empty() {
             self.other_sessions.insert(old, current);
         }
-        let next = self.other_sessions.remove(name).unwrap_or_default();
-        self.runtime = next.runtime;
-        self.hidden = next.hidden;
+        let next = self.other_sessions.remove(&next_key).unwrap_or_default();
+        self.restore_session(next);
     }
 
+    pub fn switch_env(&mut self, name: &str) {
+        let old_key = self.scope_key();
+        self.active_env = name.to_string();
+        self.switch_session(old_key);
+    }
+
+    /// Moves everything kept under a request's id to its new id after a rename.
     pub fn rekey(&mut self, old: &str, new: &str) {
         if old == new {
             return;
@@ -385,7 +398,8 @@ impl Workspace {
     pub fn scopes(&self) -> VariableScopes {
         VariableScopes {
             secrets: self.collection.variables.iter().chain(self.active_environment().into_iter().flat_map(|e| &e.values))
-                .filter(|v| v.secret || credentials::sensitive(&v.name)).map(|v| v.name.clone()).collect(),
+                .filter(|v| v.secret || credentials::sensitive(&v.name)).map(|v| v.name.clone())
+                .chain(self.session_secrets.iter().cloned()).collect(),
             collection: rows_to_map(&self.collection.variables),
             environment: self.active_environment().map(|e| rows_to_map(&e.values)).unwrap_or_default(),
             runtime: self.runtime.clone(),
@@ -502,9 +516,9 @@ pub enum ModalKind {
 pub enum Msg {
     TreeChanged(PathBuf),
     /// `env`: the environment it was sent under, whose session its scripts' changes go to.
-    Sent { root: PathBuf, env: String, token: u64, result: Box<ExecResult>, changes: Vec<(String, Option<String>)> },
+    Sent { root: PathBuf, env: String, token: u64, result: Box<ExecResult>, changes: SessionChanges },
     Run { root: PathBuf, event: RunEvent },
-    RunDone { root: PathBuf, env: String, summary: RunSummary, changes: Vec<(String, Option<String>)> },
+    RunDone { root: PathBuf, env: String, summary: RunSummary, changes: SessionChanges },
 }
 
 /// How long a failed autosave waits before trying again.
@@ -564,13 +578,14 @@ pub struct App {
     next_token: u64,
 }
 
-/// Differences between two runtime scopes, as set/unset operations.
-/// A run row as the runner shows it: no request or response body. A run
-/// can make 10,000 requests; the latest full response of each is kept in
-/// `results`, and opens in its tab.
+pub struct SessionChanges {
+    edits: Vec<(String, Option<String>)>,
+    secrets: std::collections::BTreeSet<String>,
+}
+
 /// What a send did to the session: sets, and unsets (`None`). Applied to the
 /// workspace afterwards, since other sends may have changed it meanwhile.
-fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(String, Option<String>)> {
+fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> SessionChanges {
     let mut changes = Vec::new();
     for (k, v) in &after.runtime {
         if before.runtime.get(k) != Some(v) {
@@ -583,28 +598,38 @@ fn runtime_changes(before: &VariableScopes, after: &VariableScopes) -> Vec<(Stri
             changes.push((k.clone(), None));
         }
     }
-    changes
+    SessionChanges {
+        edits: changes,
+        secrets: after.secrets.iter().filter(|n| after.runtime.contains_key(*n)).cloned().collect(),
+    }
 }
 
 /// Folds a send's variable changes into the session of `env`, the
 /// environment it was sent under, active or not.
-fn apply_changes(ws: &mut Workspace, env: &str, changes: Vec<(String, Option<String>)>) {
-    if changes.is_empty() {
+fn apply_changes(ws: &mut Workspace, env: &str, changes: SessionChanges) {
+    if changes.edits.is_empty() && changes.secrets.is_empty() {
         return;
     }
-    let session = if ws.active_env == env {
-        Session { runtime: std::mem::take(&mut ws.runtime), hidden: std::mem::take(&mut ws.hidden) }
+    let active = ws.scope_key() == env;
+    let mut session = if active {
+        ws.take_session()
     } else {
+        if env != crate::security::scope_key(ws.root(), None) && !ws.environments.iter()
+            .any(|e| crate::security::scope_key(ws.root(), Some(e)) == env) {
+            return; // The environment was removed during the send.
+        }
         ws.other_sessions.remove(env).unwrap_or_default()
     };
     let mut scopes = VariableScopes { runtime: session.runtime, hidden: session.hidden, ..VariableScopes::default() };
-    for (name, value) in changes {
+    for (name, value) in changes.edits {
         scopes.apply_change(&name, value.as_deref());
     }
-    let session = Session { runtime: scopes.runtime, hidden: scopes.hidden };
-    if ws.active_env == env {
-        ws.runtime = session.runtime;
-        ws.hidden = session.hidden;
+    session.secrets.extend(changes.secrets);
+    session.secrets.retain(|name| scopes.runtime.contains_key(name));
+    session.runtime = scopes.runtime;
+    session.hidden = scopes.hidden;
+    if active {
+        ws.restore_session(session);
     } else {
         ws.other_sessions.insert(env.to_string(), session);
     }
@@ -969,6 +994,7 @@ impl App {
             active_env,
             runtime: VarMap::new(),
             hidden: Default::default(),
+            session_secrets: Default::default(),
             other_sessions: HashMap::new(),
             tabs: Vec::new(),
             active: None,
@@ -1115,11 +1141,13 @@ impl App {
         }
         ws.drafts = drafts;
         ws.saved = saved;
+        let old_key = ws.scope_key();
         if !environments.iter().any(|e| e.name == ws.active_env) && !ws.active_env.is_empty() {
-            ws.switch_env(&environments.first().map(|e| e.name.clone()).unwrap_or_default());
+            ws.active_env = environments.first().map(|e| e.name.clone()).unwrap_or_default();
         }
         ws.collection = collection;
         ws.environments = environments;
+        ws.switch_session(old_key);
         self.sync_engine();
     }
 
@@ -1544,7 +1572,7 @@ impl App {
                             let old = crate::security::scope_key(&root, Some(&env));
                             let new = crate::security::scope_key(&root, Some(&renamed));
                             if let Some(profile) = self.app_state.profiles.shift_remove(&old) {
-                                self.app_state.profiles.insert(new, profile);
+                                self.app_state.profiles.insert(new.clone(), profile);
                                 self.persist_state();
                             }
                             let was_active = self.ws.as_ref().is_some_and(|ws| ws.active_env == env.name);
@@ -1552,8 +1580,9 @@ impl App {
                             if let Some(ws) = self.ws.as_mut() {
                                 if was_active {
                                     ws.active_env = name.clone();
-                                } else if let Some(session) = ws.other_sessions.remove(&env.name) {
-                                    ws.other_sessions.insert(name.clone(), session);
+                                    ws.environments[index] = renamed;
+                                } else if let Some(session) = ws.other_sessions.remove(&old) {
+                                    ws.other_sessions.insert(new, session);
                                 }
                             }
                             self.refresh();
@@ -1588,10 +1617,11 @@ impl App {
                             if let Some(ws) = &mut self.ws {
                                 let key = crate::security::scope_key(ws.root(), Some(&env));
                                 self.app_state.profiles.shift_remove(&key);
-                                ws.other_sessions.remove(&env.name);
+                                ws.other_sessions.remove(&key);
                                 if ws.active_env == env.name {
                                     ws.runtime.clear();
                                     ws.hidden.clear();
+                                    ws.session_secrets.clear();
                                 }
                                 self.refresh();
                                 self.other_engines.remove(&key);
@@ -1838,7 +1868,7 @@ impl App {
         let collection = ws.collection.clone();
         let mut scopes = ws.scopes();
         let root = ws.root().to_path_buf();
-        let env = ws.active_env.clone();
+        let env = ws.scope_key();
 
         let handle = self.rt.spawn(async move {
             let before = scopes.clone();
@@ -1877,7 +1907,7 @@ impl App {
         let collection = ws.collection.clone();
         let mut scopes = ws.scopes();
         let root = ws.root().to_path_buf();
-        let env = ws.active_env.clone();
+        let env = ws.scope_key();
         let per_iteration = requests.len();
         let run_options = options.clone();
 
@@ -2082,7 +2112,7 @@ mod tests {
         after.apply_change("b", None);
         after.apply_change("token", None);
         let changes = runtime_changes(&before, &after);
-        assert_eq!(changes, vec![("c".to_string(), Some("3".to_string())), ("b".to_string(), None), ("token".to_string(), None)]);
+        assert_eq!(changes.edits, vec![("c".to_string(), Some("3".to_string())), ("b".to_string(), None), ("token".to_string(), None)]);
         assert_eq!(after.hidden.iter().collect::<Vec<_>>(), ["b", "token"]);
     }
 }

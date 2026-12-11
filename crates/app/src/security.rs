@@ -25,7 +25,7 @@ impl Workspace {
             r.rows(&env.values);
         }
         let scopes = self.scopes();
-        r.variables(&scopes.flatten(), &scopes.secrets);
+        r.scopes(&scopes);
         r
     }
 
@@ -43,7 +43,14 @@ impl Workspace {
     fn snapshot(&self) -> String {
         let mut drafts: Vec<_> = self.drafts.iter().collect();
         drafts.sort_by_key(|(id, _)| *id);
-        fingerprint(&(&self.collection, drafts, self.active_environment(), &self.runtime, &self.hidden))
+        fingerprint(&(
+            &self.collection,
+            drafts,
+            self.active_environment(),
+            &self.runtime,
+            &self.hidden,
+            &self.session_secrets,
+        ))
     }
 }
 

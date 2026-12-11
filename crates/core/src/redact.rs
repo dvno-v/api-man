@@ -45,6 +45,14 @@ impl Redactor {
         }
     }
 
+    pub fn scopes(&mut self, scopes: &crate::VariableScopes) {
+        // A script can read a lower-priority scope directly, even when a
+        // different value wins during request interpolation.
+        for map in [&scopes.collection, &scopes.environment, &scopes.runtime] {
+            self.variables(map, &scopes.secrets);
+        }
+    }
+
     pub fn text(&self, input: &str) -> String {
         if self.overflow {
             return MASK.into();
@@ -121,7 +129,9 @@ impl Redactor {
     }
 
     fn body(&self, bytes: &mut Arc<Vec<u8>>, content_type: &str) {
-        let Ok(raw) = std::str::from_utf8(bytes) else { return };
+        // Match the UI's text decoding even when part of the body is invalid.
+        let decoded = String::from_utf8_lossy(bytes);
+        let raw = decoded.as_ref();
         let text = if raw.trim_start().starts_with(['{', '[']) {
             map_json(raw, |_| MASK.into())
         } else if content_type.starts_with("application/x-www-form-urlencoded") {
@@ -159,6 +169,13 @@ impl Redactor {
         }
     }
 
+    pub fn script_response(&self, response: &mut HttpResponse) {
+        self.response(response);
+        if !response.is_text && !response.body.is_empty() {
+            response.body = Arc::new(MASK.as_bytes().to_vec());
+        }
+    }
+
     pub fn result(&mut self, result: &mut ExecResult) {
         if let Some(sent) = &mut result.sent {
             self.learn_sent(sent);
@@ -177,6 +194,11 @@ impl Redactor {
                 // Capture common login response fields for logs and test output.
                 map_json(text, |raw| {
                     self.add(raw);
+                    if raw.contains('\\')
+                        && let Ok(decoded) = serde_json::from_str::<String>(&format!("\"{raw}\""))
+                    {
+                        self.add(&decoded);
+                    }
                     MASK.into()
                 });
             }
