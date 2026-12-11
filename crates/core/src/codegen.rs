@@ -155,8 +155,11 @@ fn wget(sent: &SentRequest) -> String {
     shell_lines(first, rest)
 }
 
-/// Renders `sent` (fully resolved) as a runnable snippet.
+/// Renders a shareable snippet with credential fields masked.
 pub fn snippet(lang: SnippetLang, sent: &SentRequest) -> String {
+    let mut safe = sent.clone();
+    crate::redact::Redactor::default().sent(&mut safe);
+    let sent = &safe;
     match lang {
         SnippetLang::Curl => curl(sent),
         SnippetLang::Fetch => fetch(sent),

@@ -486,7 +486,7 @@ fn cookie_card(ui: &mut Ui, c: &apiman_core::http::engine::CookieInfo, p: &Palet
                 widgets::pill(ui, "HttpOnly", p.text_dim, p.hover);
             }
         });
-        ui.add(egui::Label::new(RichText::new(&c.value).font(theme::mono(12.0))).selectable(true).wrap());
+        ui.add(egui::Label::new(RichText::new(apiman_core::credentials::MASK).font(theme::mono(12.0))).selectable(true).wrap());
         if let Some(exp) = &c.expires {
             ui.label(RichText::new(format!("Expires {exp}")).size(11.5).color(p.text_faint));
         }

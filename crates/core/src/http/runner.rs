@@ -17,6 +17,8 @@ use crate::model::{
 };
 use crate::scripting::{self, HeaderOp, NextRequest, ScriptInfo, ScriptOutcome};
 use crate::template::interpolate;
+use crate::redact::Redactor;
+use crate::credentials;
 
 /// What a single run produced, plus any flow control a script asked for.
 #[derive(Clone, Debug, Default)]
@@ -86,7 +88,9 @@ where
     F: FnOnce(scripting::SendHook<'_>) -> ScriptOutcome + Send + 'static,
 {
     let engine = engine.clone();
-    let settings = settings.clone();
+    let mut settings = settings.clone();
+    settings.access.require_origin = true;
+    settings.cookie_jar &= settings.access.script_secrets;
     let handle = tokio::runtime::Handle::current();
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(Arc::clone(&cancel));
@@ -96,12 +100,20 @@ where
     let thread = std::thread::Builder::new().name("api-man script".into()).stack_size(2 << 20).spawn(move || {
         let watch = Arc::clone(&cancel);
         let hook = move |mut sent: SentRequest| -> Result<crate::model::HttpResponse, String> {
+            if !settings.access.script_network {
+                return Err("Script network access is disabled in Security.".into());
+            }
             if watch.load(Ordering::Relaxed) {
                 return Err("Request cancelled".into());
             }
             handle.block_on(async {
                 tokio::select! {
-                    result = engine.execute(&mut sent, &settings) => result.map_err(|e| e.0),
+                    result = engine.execute(&mut sent, &settings) => result.map(|mut response| {
+                        if !settings.access.script_secrets {
+                            Redactor::default().response(&mut response);
+                        }
+                        response
+                    }).map_err(|e| e.0),
                     () = until_set(&watch) => Err("Request cancelled".into()),
                 }
             })
@@ -141,9 +153,60 @@ fn apply_header_ops(sent: &mut SentRequest, ops: &[HeaderOp], scopes: &VariableS
     }
 }
 
+fn script_scopes(scopes: &VariableScopes, settings: &RequestSettings) -> VariableScopes {
+    let mut snapshot = scopes.clone();
+    if !settings.access.script_secrets {
+        for map in [&mut snapshot.collection, &mut snapshot.environment, &mut snapshot.runtime] {
+            map.retain(|name, _| !scopes.secrets.contains(name) && !credentials::sensitive(name));
+        }
+    }
+    snapshot
+}
+
+pub fn has_scripts(request: &RequestNode, collection: &Collection) -> bool {
+    !request.scripts.is_empty() || !request.asserts.is_empty() || !collection.scripts.is_empty()
+        || collection.ancestors(&request.id).iter().any(|f| !f.scripts.is_empty())
+}
+
 /// Runs one request end to end, mutating `scopes.runtime` with anything the
 /// scripts set.
 pub async fn run_request(
+    engine: &Engine,
+    request: &RequestNode,
+    collection: &Collection,
+    scopes: &mut VariableScopes,
+    settings: &RequestSettings,
+    info: ScriptInfo,
+) -> RequestOutcome {
+    if !settings.access.scripts && has_scripts(request, collection) {
+        return RequestOutcome {
+            result: ExecResult {
+                request_id: request.id.clone(), request_name: request.name.clone(),
+                error: Some("Restricted mode blocked this request. Review scripts and assertions, then approve them in Security.".into()),
+                ..Default::default()
+            },
+            next: None,
+        };
+    }
+    let mut settings = settings.clone();
+    scopes.secrets.extend(collection.variables.iter().filter(|v| v.secret).map(|v| v.name.clone()));
+    let mut redactor = Redactor::default();
+    let vars = scopes.flatten();
+    redactor.variables(&vars, &scopes.secrets);
+    let mut extracted = Vec::new();
+    credentials::protect_request(&mut request.clone(), &mut extracted);
+    redactor.rows(&extracted);
+    let uploads = request.body.kind == crate::BodyType::Binary || request.body.fields.iter().any(|f| f.enabled && f.file);
+    settings.access.require_origin |= !extracted.is_empty() || !scopes.secrets.is_empty()
+        || uploads || vars.keys().any(|k| credentials::sensitive(k))
+        || (has_scripts(request, collection) && settings.access.script_secrets);
+    let mut outcome = execute_request(engine, request, collection, scopes, &settings, info).await;
+    redactor.variables(&scopes.flatten(), &scopes.secrets);
+    redactor.result(&mut outcome.result);
+    outcome
+}
+
+async fn execute_request(
     engine: &Engine,
     request: &RequestNode,
     collection: &Collection,
@@ -162,8 +225,11 @@ pub async fn run_request(
     let mut edited: Option<RequestNode> = None;
 
     for stage in stages(request, collection, true) {
-        let req = edited.clone().unwrap_or_else(|| request.clone());
-        let (code, snapshot, info) = (stage.code.clone(), scopes.clone(), info.clone());
+        let mut req = edited.clone().unwrap_or_else(|| request.clone());
+        if !settings.access.script_secrets {
+            credentials::protect_request(&mut req, &mut Vec::new());
+        }
+        let (code, snapshot, info) = (stage.code.clone(), script_scopes(scopes, settings), info.clone());
         let outcome = run_script(engine, settings, move |hook| {
             scripting::run_pre_request(&code, &snapshot, &req, &info, Some(hook))
         })
@@ -202,6 +268,11 @@ pub async fn run_request(
     };
     apply_header_ops(&mut sent, &header_ops, scopes);
 
+    // Pre-request scripts may introduce credentials or switch to an upload.
+    let mut settings = settings.clone();
+    settings.access.require_origin |= scopes.runtime.keys().any(|k| credentials::sensitive(k))
+        || request.body.kind == crate::BodyType::Binary || request.body.fields.iter().any(|f| f.enabled && f.file);
+    let settings = &settings;
     let response = engine.execute(&mut sent, settings).await;
     result.sent = Some(sent.clone());
     let response = match response {
@@ -221,8 +292,15 @@ pub async fn run_request(
     for (index, stage) in post.into_iter().enumerate() {
         // Declarative asserts run once, after the request's own script.
         let asserts = if index == last { request.asserts.clone() } else { Vec::new() };
-        let (code, snapshot, sent, response, info) =
-            (stage.code.clone(), scopes.clone(), sent.clone(), response.clone(), info.clone());
+        let (code, snapshot, mut sent, mut response, info) =
+            (stage.code.clone(), script_scopes(scopes, settings), sent.clone(), response.clone(), info.clone());
+        if !settings.access.script_secrets {
+            let mut redactor = Redactor::default();
+            redactor.variables(&scopes.flatten(), &scopes.secrets);
+            redactor.learn_sent(&sent);
+            redactor.sent(&mut sent);
+            redactor.response(&mut response);
+        }
         let outcome = run_script(engine, settings, move |hook| {
             scripting::run_post_response(&code, &asserts, &snapshot, &sent, &response, &info, Some(hook))
         })
@@ -379,6 +457,13 @@ mod tests {
         c
     }
 
+    fn trusted_settings() -> RequestSettings {
+        RequestSettings {
+            access: crate::security::Access { scripts: true, script_secrets: true, script_network: true, ..Default::default() },
+            ..RequestSettings::default()
+        }
+    }
+
     fn info() -> ScriptInfo {
         ScriptInfo::default()
     }
@@ -391,7 +476,7 @@ mod tests {
         r.scripts.post = "pm.test('is ok', () => pm.response.to.be.ok)".into();
         let c = collection_of(&[r.clone()]);
         let mut scopes = VariableScopes::default();
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert!(out.result.error.is_none(), "{:?}", out.result.error);
         assert_eq!(out.result.response.as_ref().unwrap().status, 200);
         let names: Vec<(&str, bool)> = out.result.tests.iter().map(|t| (t.name.as_str(), t.passed)).collect();
@@ -405,7 +490,7 @@ mod tests {
         r.scripts.pre = format!("pm.environment.set('base', '{}')", server.base);
         let c = collection_of(&[r.clone()]);
         let mut scopes = VariableScopes::default();
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert!(out.result.error.is_none(), "{:?}", out.result.error);
         assert_eq!(scopes.runtime.get("base"), Some(&server.base));
     }
@@ -426,7 +511,7 @@ mod tests {
             &[login, me],
             &c,
             &mut scopes,
-            &RequestSettings::default(),
+            &trusted_settings(),
             &RunOptions::default(),
             |event| {
                 events += 1;
@@ -439,7 +524,7 @@ mod tests {
         assert_eq!(events, 4);
         assert_eq!(summary.results.len(), 2);
         let echo: serde_json::Value = serde_json::from_slice(&finished[1].response.as_ref().unwrap().body).unwrap();
-        assert_eq!(echo["headers"]["authorization"], "Bearer tok-123");
+        assert_eq!(echo["headers"]["authorization"], credentials::MASK);
         // The summary keeps every execution, so not their bodies.
         assert!(summary.results.iter().all(|r| r.response.as_ref().unwrap().body.is_empty()));
         assert_eq!(summary.results[1].response.as_ref().unwrap().status, 200);
@@ -449,7 +534,7 @@ mod tests {
     async fn build_failures_send_nothing() {
         let r = request("x", "{{missing}}/path");
         let c = collection_of(std::slice::from_ref(&r));
-        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &trusted_settings(), info()).await;
         assert_eq!(out.result.error.as_deref(), Some("URL has unresolved variable: {{missing}}"));
         assert!(out.result.sent.is_none());
     }
@@ -460,7 +545,7 @@ mod tests {
         let mut r = request("x", &server.url("/json"));
         r.scripts.pre = "throw new Error('nope')".into();
         let c = collection_of(&[r.clone()]);
-        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &trusted_settings(), info()).await;
         assert_eq!(out.result.error.as_deref(), Some("Pre-request script failed: nope"));
         assert!(out.result.sent.is_none());
     }
@@ -478,7 +563,7 @@ mod tests {
         c.scripts = Scripts { pre: "console.log('collection')".into(), post: "console.log('collection post')".into() };
         c.children = vec![TreeNode::Folder(folder)];
 
-        let out = run_request(&Engine::new(), &inner, &c, &mut VariableScopes::default(), &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &inner, &c, &mut VariableScopes::default(), &trusted_settings(), info()).await;
         let lines: Vec<&str> = out.result.console.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(lines, ["collection", "folder", "request", "collection post", "request post"]);
     }
@@ -490,7 +575,7 @@ mod tests {
         r.headers = vec![KeyValue::new("X-Remove", "1")];
         r.scripts.pre = "pm.request.headers.add({key: 'X-Sig', value: '{{sig}}'}); pm.request.headers.remove('X-Remove'); pm.variables.set('sig', 'abc')".into();
         let c = collection_of(&[r.clone()]);
-        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut VariableScopes::default(), &trusted_settings(), info()).await;
         let echo: serde_json::Value = serde_json::from_slice(&out.result.response.unwrap().body).unwrap();
         assert_eq!(echo["headers"]["x-sig"], "abc");
         assert!(echo["headers"].get("x-remove").is_none());
@@ -512,7 +597,7 @@ mod tests {
             &all,
             &c,
             &mut VariableScopes::default(),
-            &RequestSettings::default(),
+            &trusted_settings(),
             &RunOptions::default(),
             |_| {},
         )
@@ -531,7 +616,7 @@ mod tests {
         );
         let c = collection_of(&[r.clone()]);
         let mut scopes = VariableScopes::default();
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert!(out.result.error.is_none(), "{:?}", out.result.error);
         assert_eq!(scopes.runtime.get("fetched").map(String::as_str), Some("tok-123"));
     }
@@ -567,7 +652,7 @@ mod tests {
         let c = collection_of(&[r.clone()]);
         let task = tokio::spawn(async move {
             let mut scopes = VariableScopes::default();
-            run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await
+            run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await
         });
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         task.abort();
@@ -590,7 +675,7 @@ mod tests {
         let c = collection_of(&[r.clone()]);
         let mut scopes = VariableScopes::default();
         scopes.runtime.insert("n".into(), "7".into());
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert!(out.result.error.is_none(), "{:?}", out.result.error);
         let echo: serde_json::Value = serde_json::from_slice(&out.result.response.unwrap().body).unwrap();
         assert_eq!(echo["method"], "POST");
@@ -599,7 +684,7 @@ mod tests {
 
         r.scripts.pre = "pm.request.method = 'BREW'".into();
         let c = collection_of(&[r.clone()]);
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert!(out.result.error.unwrap().contains("BREW"));
     }
 
@@ -615,7 +700,7 @@ mod tests {
         let started = std::time::Instant::now();
         let out = rt.block_on(async {
             let mut scopes = VariableScopes::default();
-            run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await
+            run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await
         });
         let waited = started.elapsed();
         assert!(waited >= scripting::STUCK_AFTER && waited < scripting::STUCK_AFTER + std::time::Duration::from_secs(2), "{waited:?}");
@@ -641,7 +726,7 @@ mod tests {
         );
         let c = collection_of(&[r.clone()]);
         let mut scopes = VariableScopes::default();
-        let settings = RequestSettings { timeout_ms: 30_000, ..RequestSettings::default() };
+        let settings = RequestSettings { timeout_ms: 30_000, ..trusted_settings() };
         let out = run_request(&Engine::new(), &r, &c, &mut scopes, &settings, info()).await;
         assert_eq!(scopes.runtime.get("done").map(String::as_str), Some("yes"), "{:?}", out.result.error);
     }
@@ -655,11 +740,75 @@ mod tests {
         c.scripts.pre = "pm.environment.unset('token')".into();
         let mut scopes = VariableScopes::default();
         scopes.environment.insert("token".into(), "secret".into());
-        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &RequestSettings::default(), info()).await;
+        let out = run_request(&Engine::new(), &r, &c, &mut scopes, &trusted_settings(), info()).await;
         assert_eq!(out.result.console.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["undefined"]);
         // Before, the build quietly fell back to the environment's value.
         assert_eq!(out.result.error.as_deref(), Some("URL has unresolved variable: {{token}}"));
         assert!(out.result.sent.is_none());
         assert!(scopes.hidden.contains("token"));
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::{KeyValue, http::testserver::TestServer, security::Access};
+
+    async fn execute(r: RequestNode, access: Access, scopes: &mut VariableScopes) -> ExecResult {
+        run_request(&Engine::new(), &r, &Collection::default(), scopes,
+            &RequestSettings { access, ..Default::default() }, ScriptInfo::default()).await.result
+    }
+
+    #[tokio::test]
+    async fn restricted_by_default_including_assertions() {
+        let r = RequestNode { asserts: vec!["true".into()], ..Default::default() };
+        let result = execute(r, Access::default(), &mut Default::default()).await;
+        assert!(result.error.unwrap().contains("Restricted mode"));
+        assert!(result.sent.is_none());
+    }
+
+    #[tokio::test]
+    async fn secrets_are_usable_on_the_wire_but_hidden_from_scripts_and_results() {
+        let server = TestServer::start();
+        let mut r = RequestNode { url: server.url("/echo"), ..Default::default() };
+        r.headers.push(KeyValue::new("Custom", "{{private}}"));
+        r.scripts.pre = "pm.variables.set('visible', String(!!pm.environment.get('private')))".into();
+        r.scripts.post = "pm.variables.set('seen', pm.request.headers.get('Custom')); console.log(pm.response.text())".into();
+        let mut scopes = VariableScopes::default();
+        scopes.secrets.insert("private".into());
+        scopes.environment.insert("private".into(), "dummy-private".into());
+        for allowed in [false, true] {
+            let access = Access { scripts: true, script_secrets: allowed, origins: Some(vec![server.base.clone()]), ..Default::default() };
+            let result = execute(r.clone(), access, &mut scopes).await;
+            assert_eq!(result.error, None);
+            assert_eq!(scopes.runtime["visible"], allowed.to_string());
+            assert_eq!(scopes.runtime["seen"], if allowed { "dummy-private" } else { credentials::MASK });
+            assert!(!serde_json::to_string(&result).unwrap().contains("dummy-private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gates_script_network_and_the_destination_after_script_edits() {
+        let server = TestServer::start();
+        let mut r = RequestNode { url: server.url("/json"), ..Default::default() };
+        r.scripts.pre = format!("await new Promise(ok => pm.sendRequest('{}', (err) => {{ pm.variables.set('blocked', String(!!err)); ok(); }}));", r.url);
+        let mut access = Access { scripts: true, origins: Some(vec![server.base.clone()]), ..Default::default() };
+        let mut scopes = VariableScopes::default();
+        for network in [false, true] {
+            access.script_network = network;
+            let result = execute(r.clone(), access.clone(), &mut scopes).await;
+            assert_eq!(result.error, None);
+            assert_eq!(scopes.runtime["blocked"], (!network).to_string());
+        }
+        access.origins = Some(Vec::new());
+        let result = execute(r.clone(), access.clone(), &mut scopes).await;
+        assert_eq!(result.error, None);
+        assert_eq!(scopes.runtime["blocked"], "true");
+
+        access.origins = Some(vec![server.base.clone()]);
+        r.scripts.pre = "pm.request.url = 'http://127.0.0.1:1/changed'".into();
+        r.auth = crate::Auth::bearer("dummy-credential");
+        let result = execute(r, access, &mut scopes).await;
+        assert!(result.error.unwrap().contains("Destination blocked"));
     }
 }

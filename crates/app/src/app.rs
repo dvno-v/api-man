@@ -19,7 +19,7 @@ use apiman_core::model::*;
 use apiman_core::scripting::ScriptInfo;
 use apiman_core::state::AppState;
 use apiman_core::store::{self, schema::CollectionMeta, schema::FolderMeta};
-use apiman_core::{codegen, postman, watcher};
+use apiman_core::{codegen, credentials, postman, watcher};
 
 use crate::theme::ThemeChoice;
 
@@ -126,6 +126,7 @@ pub enum Modal {
     Collection { tab: MetaTab },
     Folder { tab: MetaTab, draft: Box<FolderNode> },
     Settings,
+    Security { origin: String, review: String },
     Snippet { request_id: String, lang: codegen::SnippetLang },
     Cookies,
     /// The dialog's own rows, so unticking or clearing one doesn't make it
@@ -354,6 +355,8 @@ impl Workspace {
     /// The scopes a send would use right now.
     pub fn scopes(&self) -> VariableScopes {
         VariableScopes {
+            secrets: self.collection.variables.iter().chain(self.active_environment().into_iter().flat_map(|e| &e.values))
+                .filter(|v| v.secret || credentials::sensitive(&v.name)).map(|v| v.name.clone()).collect(),
             collection: rows_to_map(&self.collection.variables),
             environment: self.active_environment().map(|e| rows_to_map(&e.values)).unwrap_or_default(),
             runtime: self.runtime.clone(),
@@ -374,7 +377,7 @@ impl Workspace {
         for name in scopes.runtime.keys() {
             sources.insert(name.clone(), "this session");
         }
-        crate::widgets::VarLookup { values: scopes.flatten(), sources }
+        crate::widgets::VarLookup { values: self.display_vars(), sources }
     }
 }
 
@@ -440,6 +443,9 @@ pub enum Action {
     RemoveEnvironment(usize),
 
     SetSettings(RequestSettings),
+    SetProfile(String, apiman_core::security::Profile),
+    EncryptLocal,
+    ConfirmedExecution(Box<Action>, String),
     Show(ModalKind),
     TogglePalette,
     Toast(ToastKind, String),
@@ -456,6 +462,7 @@ pub enum ModalKind {
     Environments,
     Collection,
     Settings,
+    Security,
     Cookies,
     Session,
     Shortcuts,
@@ -508,6 +515,8 @@ impl Drop for Background {
 pub struct App {
     pub rt: Background,
     pub engine: Engine,
+    pub engine_scope: Option<String>,
+    pub other_engines: HashMap<String, Engine>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub ctx: egui::Context,
@@ -587,6 +596,8 @@ impl App {
         let mut app = App {
             rt,
             engine: Engine::new(),
+            engine_scope: None,
+            other_engines: HashMap::new(),
             tx,
             rx,
             ctx,
@@ -695,19 +706,19 @@ impl App {
             }
         }
         self.sweep_images();
-        self.allow_picked_files();
     }
 
     /// Files chosen with a file button may be uploaded from this computer.
     fn allow_picked_files(&mut self) {
         let picked = crate::ui::kv::take_picked_files(&self.ctx);
-        let mut settings = self.app_state.settings.clone();
+        if picked.is_empty() || self.ws.is_none() { return; }
+        let mut settings = self.settings();
         for path in picked {
             if !settings.allowed_files.contains(&path) {
                 settings.allowed_files.push(path);
             }
         }
-        if settings != self.app_state.settings {
+        if settings != self.settings() {
             self.apply(Action::SetSettings(settings));
         }
     }
@@ -736,6 +747,11 @@ impl App {
         // A failed write stays pending, so a reload doesn't swap the edits for
         // what is on disk; it is retried, and reported once per failure.
         if ws.meta_save_at.is_some_and(|t| t <= now) {
+            let c = &mut ws.collection;
+            let names = credentials::credential_names(c);
+            credentials::mark_references(&mut c.variables, &names);
+            credentials::protect_auth(&mut c.auth, &mut c.variables);
+            credentials::protect_rows(&mut c.headers, &mut c.variables);
             match store::save_collection_meta(&ws.collection.root_dir, &CollectionMeta::of(&ws.collection)) {
                 Ok(()) => {
                     ws.meta_save_at = None;
@@ -751,6 +767,10 @@ impl App {
             }
         }
         if ws.env_save_at.is_some_and(|t| t <= now) {
+            let names = credentials::credential_names(&ws.collection);
+            for env in &mut ws.environments {
+                credentials::mark_references(&mut env.values, &names);
+            }
             let mut failed = Vec::new();
             let changed: Vec<Environment> = ws.environments.iter().filter(|e| !ws.env_disk.contains(e)).cloned().collect();
             for env in &changed {
@@ -851,15 +871,18 @@ impl App {
         let root = ws.root().to_path_buf();
         let mut warnings = Vec::new();
         for file in store::secret_files(&root) {
-            if ws.secrets_checked.insert(file.clone())
-                && let Some(why) = store::git_exposure(&root, &file)
-            {
+            if ws.secrets_checked.insert(file.clone()) {
                 let shown = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
-                warnings.push(format!("{shown} {why}. Its secret values would be committed."));
+                if let Some(why) = store::git_exposure(&root, &file) {
+                    warnings.push(format!("{shown} {why}. Remove it from version control."));
+                }
+                if store::legacy_secrets(&file) {
+                    warnings.push(format!("{shown} is plaintext. Open Security and choose Encrypt existing local files."));
+                }
             }
         }
         for warning in warnings {
-            self.toast(ToastKind::Error, "Secrets could be committed", warning);
+            self.toast(ToastKind::Error, "Check local secrets", warning);
         }
     }
 
@@ -935,6 +958,7 @@ impl App {
             drafts_save_failed: HashSet::new(),
         });
         self.modal = None;
+        self.sync_engine();
 
         let saved = self.prefs.open_tabs.get(&root.to_string_lossy().into_owned()).cloned().unwrap_or_default();
         for id in &saved.tabs {
@@ -950,6 +974,8 @@ impl App {
     /// Lets go of the open collection, stopping its sends and its run.
     fn drop_workspace(&mut self) {
         if let Some(old) = self.ws.take() {
+            self.sync_engine();
+            self.other_engines.clear();
             for uri in old.ui.images.values().filter_map(|image| image.shown.as_ref().ok()) {
                 self.ctx.forget_image(uri);
             }
@@ -1065,6 +1091,7 @@ impl App {
         }
         ws.collection = collection;
         ws.environments = environments;
+        self.sync_engine();
     }
 
     // ---------------------------------------------------------------------
@@ -1072,6 +1099,8 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub fn apply_actions(&mut self) {
+        // Record file permissions before processing a possible environment switch.
+        self.allow_picked_files();
         let mut guard = 0;
         while !self.actions.is_empty() && guard < 64 {
             guard += 1;
@@ -1375,11 +1404,12 @@ impl App {
                 Err(e) => self.error(e.0),
             },
 
-            Action::Send(id) => self.send(&id),
+            Action::Send(_) | Action::StartRun(_, _) => self.execute_action(action, None),
+            Action::ConfirmedExecution(action, snapshot) => self.execute_action(*action, Some(snapshot)),
             Action::SendActive => {
                 if let Some(id) = self.ws.as_ref().and_then(|ws| ws.active.clone())
                     && id != RUNNER_TAB {
-                        self.send(&id);
+                        self.execute_action(Action::Send(id), None);
                     }
             }
             Action::Cancel(id) => {
@@ -1411,7 +1441,7 @@ impl App {
                 }
                 self.modal = Some(Modal::RunSetup { target, label, count, iterations: "1".into(), delay: "0".into(), stop_on_failure: false });
             }
-            Action::StartRun(target, options) => self.start_run(target, options),
+
             Action::StopRun => {
                 if let Some(run) = self.ws.as_mut().and_then(|ws| ws.run.as_mut()) {
                     if let Some(abort) = run.abort.take() {
@@ -1436,6 +1466,7 @@ impl App {
                 if let Some(ws) = self.ws.as_mut() {
                     ws.switch_env(&name);
                 }
+                self.sync_engine();
                 self.app_state.set_env(&root, &name);
                 self.persist_state();
             }
@@ -1480,7 +1511,13 @@ impl App {
                 if let Some(env) = env {
                     self.flush_now();
                     match store::rename_environment(&root, &env, &name) {
-                        Ok(_) => {
+                        Ok(renamed) => {
+                            let old = crate::security::scope_key(&root, Some(&env));
+                            let new = crate::security::scope_key(&root, Some(&renamed));
+                            if let Some(profile) = self.app_state.profiles.shift_remove(&old) {
+                                self.app_state.profiles.insert(new, profile);
+                                self.persist_state();
+                            }
                             let was_active = self.ws.as_ref().is_some_and(|ws| ws.active_env == env.name);
                             // Its session variables keep to it under the new name.
                             if let Some(ws) = self.ws.as_mut() {
@@ -1519,7 +1556,18 @@ impl App {
                     }
                     match store::remove_environment(&env) {
                         Ok(()) => {
-                            self.refresh();
+                            if let Some(ws) = &mut self.ws {
+                                let key = crate::security::scope_key(ws.root(), Some(&env));
+                                self.app_state.profiles.shift_remove(&key);
+                                ws.other_sessions.remove(&env.name);
+                                if ws.active_env == env.name {
+                                    ws.runtime.clear();
+                                    ws.hidden.clear();
+                                }
+                                self.refresh();
+                                self.other_engines.remove(&key);
+                                self.persist_state();
+                            }
                             self.modal = Some(Modal::Environments { selected: 0 });
                         }
                         Err(e) => self.error(e.0),
@@ -1528,7 +1576,24 @@ impl App {
             }
 
             Action::SetSettings(settings) => {
-                self.app_state.settings = settings;
+                if let Some(ws) = &self.ws {
+                    let profile = apiman_core::security::Profile { settings, ..self.profile() };
+                    self.app_state.profiles.insert(ws.scope_key(), profile);
+                } else {
+                    self.app_state.settings = settings;
+                }
+                self.persist_state();
+            }
+            Action::EncryptLocal => {
+                if let Some(root) = self.ws_root() {
+                    match store::encrypt_local_files(&root) {
+                        Ok(()) => self.toast(ToastKind::Success, "Local secret files encrypted", ""),
+                        Err(e) => self.error(e.0),
+                    }
+                }
+            }
+            Action::SetProfile(key, profile) => {
+                self.app_state.profiles.insert(key, profile);
                 self.persist_state();
             }
             Action::Show(kind) => self.show_modal(kind),
@@ -1540,6 +1605,7 @@ impl App {
             }
             Action::Toast(kind, text) => self.toast(kind, text, ""),
             Action::Copy(text) => {
+                let text = self.ws.as_ref().map(|ws| ws.redactor().text(&text)).unwrap_or(text);
                 self.ctx.copy_text(text);
                 self.toast(ToastKind::Success, "Copied to clipboard", "");
             }
@@ -1553,8 +1619,13 @@ impl App {
                 }
             }
             Action::ImportCurl(id, command) => match codegen::parse_curl(&command) {
-                Ok(parsed) => {
-                    if let Some(draft) = self.ws.as_mut().and_then(|ws| ws.drafts.get_mut(&id)) {
+                Ok(mut parsed) => {
+                    if let Some(ws) = self.ws.as_mut() && let Some(draft) = ws.drafts.get_mut(&id) {
+                        let before = ws.collection.variables.len();
+                        credentials::protect_request(&mut parsed, &mut ws.collection.variables);
+                        if ws.collection.variables.len() != before {
+                            ws.meta_save_at = Some(Instant::now());
+                        }
                         draft.method = parsed.method;
                         draft.url = parsed.url;
                         draft.params = parsed.params;
@@ -1581,6 +1652,7 @@ impl App {
             }
             ModalKind::Collection => Modal::Collection { tab: MetaTab::Variables },
             ModalKind::Settings => Modal::Settings,
+            ModalKind::Security => Modal::Security { origin: String::new(), review: self.ws.as_ref().unwrap().scripts_digest() },
             ModalKind::Cookies => Modal::Cookies,
             ModalKind::Session => {
                 let rows = self.ws.as_ref().map(|ws| ws.runtime.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect()).unwrap_or_default();
@@ -1649,7 +1721,18 @@ impl App {
     /// Writes a request's edits to its file, renaming the file if the name
     /// changed. Returns the request's id afterwards.
     fn write_request(&mut self, id: &str) -> Result<String, String> {
-        let Some(draft) = self.ws.as_ref().and_then(|ws| ws.drafts.get(id).cloned()) else { return Ok(id.to_string()) };
+        let Some(ws) = self.ws.as_mut() else { return Ok(id.to_string()) };
+        let Some(draft) = ws.drafts.get_mut(id) else { return Ok(id.to_string()) };
+        let before = ws.collection.variables.len();
+        credentials::protect_request(draft, &mut ws.collection.variables);
+        let draft = draft.clone();
+        if before != ws.collection.variables.len() || ws.meta_save_at.is_some() {
+            ws.meta_save_at = Some(Instant::now());
+            self.flush_settings(Instant::now());
+            if self.ws.as_ref().is_some_and(|ws| ws.meta_save_failed) {
+                return Err("Secure collection save failed. The request remains unsaved.".into());
+            }
+        }
         let saved_name = self.ws.as_ref().and_then(|ws| ws.saved.get(id)).map(|r| r.name.clone());
         store::save_request(&draft).map_err(|e| e.0)?;
         if let Some(ws) = self.ws.as_mut() {
@@ -1715,10 +1798,10 @@ impl App {
         }
     }
 
-    fn send(&mut self, id: &str) {
+    pub(crate) fn send(&mut self, id: &str) {
         self.next_token += 1;
         let token = self.next_token;
-        let settings = self.app_state.settings.clone();
+        let settings = self.execution_settings();
         let engine = self.engine.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1745,8 +1828,8 @@ impl App {
         ws.ui.resp_tab = if ws.ui.resp_tab == RespTab::Sent { RespTab::Body } else { ws.ui.resp_tab };
     }
 
-    fn start_run(&mut self, target: PathBuf, options: RunOptions) {
-        let settings = self.app_state.settings.clone();
+    pub(crate) fn start_run(&mut self, target: PathBuf, options: RunOptions) {
+        let settings = self.execution_settings();
         let engine = self.engine.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();

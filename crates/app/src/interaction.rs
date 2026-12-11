@@ -119,6 +119,7 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
     let base = crate::e2e::serve();
     let fx = fixture(&base);
     let mut h = harness(&fx.root);
+    crate::e2e::trust_fixture(h.state_mut(), &base);
     let login = id_of(&h, "Login");
     let me = id_of(&h, "Who am I");
 
@@ -254,7 +255,7 @@ fn palette_new_request_makes_a_new_one_even_beside_a_default_named_request() {
     let mut h = harness(&root);
     // The + button's default name is "New Request", which the palette used to
     // pick over the "New request" command, reopening the current request.
-    click(&mut h, Role::Button, "New request (Ctrl+N)");
+    click(&mut h, Role::Button, &crate::widgets::shortcut("New request (Ctrl+N)"));
     step(&mut h);
     h.key_press(Key::Enter);
     step(&mut h);
@@ -297,7 +298,7 @@ fn every_plus_and_folder_button_works_with_a_real_click() {
     let count = |h: &Harness<'_, App>| h.state().ws.as_ref().unwrap().collection.requests().len();
 
     // The sidebar's + , then the dialog's Create button.
-    click(&mut h, Role::Button, "New request (Ctrl+N)");
+    click(&mut h, Role::Button, &crate::widgets::shortcut("New request (Ctrl+N)"));
     assert_eq!(prompt(&h), "New request");
     h.event(egui::Event::Text("From header".into()));
     step(&mut h);
@@ -446,6 +447,7 @@ fn ctrl_f_finds_in_the_response_body() {
     let base = crate::e2e::serve();
     let fx = fixture(&base);
     let mut h = harness(&fx.root);
+    crate::e2e::trust_fixture(h.state_mut(), &base);
     let me = id_of(&h, "Who am I");
     click(&mut h, Role::TreeItem, "Who am I");
     step(&mut h);

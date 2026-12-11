@@ -64,7 +64,7 @@ fn sample_collection(root: &Path) {
         let env = Environment {
             name: name.into(),
             file_path: store::new_environment_path(root, name),
-            values: vec![KeyValue::new("base_url", base), KeyValue::new("pet_id", "42"), KeyValue::new("token", "s3cr3t-token").secret()],
+            values: vec![KeyValue::new("base_url", base), KeyValue::new("pet_id", "42")],
             local: false,
         };
         store::save_environment(&env).unwrap();
@@ -102,7 +102,7 @@ fn exec(id: &str, name: &str, method: &str, status: u16, tests: Vec<TestResult>)
         sent: Some(SentRequest {
             method: method.into(),
             url: "https://petstore.example.com/v2/pets?status=available&limit=20".into(),
-            headers: vec![("accept".into(), "application/json".into()), ("authorization".into(), "Bearer s3cr3t-token".into()), ("user-agent".into(), "api-man/0.2.0".into())],
+            headers: vec![("accept".into(), "application/json".into()), ("authorization".into(), apiman_core::credentials::MASK.into()), ("user-agent".into(), apiman_core::http::build::USER_AGENT.into())],
             body: None,
             ..SentRequest::default()
         }),
@@ -172,6 +172,9 @@ fn main_screen(theme: Theme, split: Split) -> (Fixture, Harness<'static, App>) {
     app.apply(Action::OpenRequest(create.clone()));
     app.apply(Action::OpenRequest(list.clone()));
     let ws = app.ws.as_mut().unwrap();
+    for env in &mut ws.environments {
+        env.values.push(KeyValue::new("token", "s3cr3t-token").secret());
+    }
     ws.results.insert(list.clone(), exec(&list, "List pets", "GET", 200, vec![TestResult::pass("Status is 200"), TestResult::pass("Returns pets")]));
     // An unsaved edit, to show the dirty markers.
     ws.drafts.get_mut(&create).unwrap().headers.push(KeyValue::new("X-Debug", "1"));
@@ -268,6 +271,7 @@ fn overlays_render() {
         (ModalKind::Environments, "modal-environments"),
         (ModalKind::Collection, "modal-collection"),
         (ModalKind::Settings, "modal-settings"),
+        (ModalKind::Security, "modal-security"),
         (ModalKind::Snippet, "modal-snippet"),
         (ModalKind::Cookies, "modal-cookies"),
         (ModalKind::Session, "modal-session"),

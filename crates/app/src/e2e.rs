@@ -57,8 +57,9 @@ pub(crate) fn serve() -> String {
                     401 => "Unauthorized",
                     _ => "Not Found",
                 };
+                let cookie = if path == "/cookie" { "Set-Cookie: sid=sample; Path=/\r\n" } else { "" };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status} {reason}\r\n{cookie}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
                     text.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -80,6 +81,15 @@ fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
 
 fn find(app: &App, name: &str) -> RequestNode {
     app.ws.as_ref().unwrap().collection.requests().into_iter().find(|r| r.name == name).cloned().unwrap_or_else(|| panic!("no request {name}"))
+}
+
+pub fn trust_fixture(app: &mut App, base: &str) {
+    let ws = app.ws.as_ref().unwrap();
+    let mut profile = app.profile();
+    profile.approved_scripts = Some(ws.scripts_digest());
+    profile.script_secrets = true;
+    profile.origins = vec![base.to_string()];
+    app.apply(Action::SetProfile(ws.scope_key(), profile));
 }
 
 fn setup(root: &Path, base: &str) -> App {
@@ -118,6 +128,7 @@ fn create_send_chain_save_rename_run_delete() {
     assert!(yaml.contains("method: POST"), "{yaml}");
     assert!(yaml.contains("url: \"{{base_url}}/login\"") || yaml.contains("url: '{{base_url}}/login'") || yaml.contains("{{base_url}}/login"), "{yaml}");
 
+    trust_fixture(&mut app, &base);
     // Send it: the script's token lands in the session scope.
     app.apply(Action::Send(login.clone()));
     assert!(app.ws.as_ref().unwrap().sending.contains_key(&login));
@@ -452,6 +463,7 @@ fn a_script_unset_hides_an_environment_value_for_later_sends() {
         draft.url = "{{base_url}}/login".into();
         draft.scripts.post = "pm.environment.unset('base_url')".into();
     }
+    trust_fixture(&mut app, &base);
     app.apply(Action::Send(id.clone()));
     wait(&mut app, "the first send", |a| a.ws.as_ref().unwrap().sending.is_empty());
     let ws = app.ws.as_ref().unwrap();
@@ -606,6 +618,7 @@ fn each_environment_keeps_its_own_session_variables() {
         draft.scripts.post = "pm.variables.set('token', (pm.environment.get('which') || 'Local') + '-' + pm.response.json().token)".into();
     }
 
+    trust_fixture(&mut app, &base);
     // Logged in under Local; switching away puts the token away with it.
     app.apply(Action::Send(login.clone()));
     wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
@@ -619,6 +632,7 @@ fn each_environment_keeps_its_own_session_variables() {
     // A login under Prod that finishes after switching back to Local
     // lands in Prod's session, not Local's.
     app.apply(Action::SetEnv("Prod".into()));
+    trust_fixture(&mut app, &base);
     app.apply(Action::Send(login.clone()));
     app.apply(Action::SetEnv("Local".into()));
     wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
@@ -745,4 +759,115 @@ fn a_failed_auto_save_is_reported_once_and_retried() {
     app.flush_debounced();
     assert!(app.dirty_names().is_empty());
     assert!(std::fs::read_to_string(&one).unwrap().contains("https://edited"));
+}
+
+#[test]
+fn paste_protects_before_autosave_and_masks_previews_and_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = setup(dir.path(), "https://api.test");
+    app.apply(Action::CreateRequest(dir.path().into(), "Paste".into()));
+    let id = find(&app, "Paste").id;
+    app.apply(Action::ImportCurl(id.clone(), "curl https://api.test -H 'Authorization: Bearer dummy-bearer' -b 'session=dummy-cookie'".into()));
+    let ws = app.ws.as_mut().unwrap();
+    assert_eq!(ws.collection.variables.len(), 2);
+    assert!(ws.collection.variables.iter().all(|v| v.secret));
+    assert!(!serde_json::to_string(&ws.drafts[&id]).unwrap().contains("dummy-"));
+    ws.environments[0].values.push(KeyValue::new("hidden", "dummy-value").secret());
+    let r = ws.drafts.get_mut(&id).unwrap();
+    r.url = "https://api.test/{{hidden}}".into();
+    r.body = Body::text(BodyType::Text, "{{hidden}}");
+    r.headers.push(KeyValue::new("X-Example", "{{hidden}}"));
+    assert_eq!(ws.var_lookup().values["hidden"], apiman_core::credentials::MASK);
+    for lang in apiman_core::codegen::SnippetLang::ALL {
+        let snippet = crate::ui::modals::snippet_code(&app.ctx, ws, &ws.drafts[&id], lang, &[]).unwrap();
+        assert!(!snippet.contains("dummy-"), "{snippet}");
+    }
+    let ctx = app.ctx.clone();
+    let mut output = ctx.run_ui(Default::default(), |_| app.apply(Action::Copy("private dummy-value".into())));
+    output.textures_delta.clear();
+    assert!(output.platform_output.commands.iter().any(|cmd| matches!(cmd,
+        egui::OutputCommand::CopyText(text) if text == "private [REDACTED]")));
+}
+
+#[test]
+fn protected_sends_are_bound_to_the_reviewed_snapshot_and_runs_always_prompt() {
+    use crate::app::Modal;
+    let base = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = setup(dir.path(), &base);
+    app.apply(Action::CreateRequest(dir.path().into(), "Update".into()));
+    let id = find(&app, "Update").id;
+    let ws = app.ws.as_mut().unwrap();
+    let draft = ws.drafts.get_mut(&id).unwrap();
+    draft.url = "{{base_url}}/login".into();
+    draft.method = HttpMethod::Post;
+    let key = ws.scope_key();
+    let mut profile = app.profile();
+    profile.protected = true;
+    app.apply(Action::SetProfile(key, profile));
+    app.apply(Action::SendActive);
+    let Some(Modal::Confirm { then, .. }) = app.modal.take() else { panic!("no confirmation") };
+    assert!(app.ws.as_ref().unwrap().sending.is_empty());
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().method = HttpMethod::Delete;
+    app.apply(*then);
+    let Some(Modal::Confirm { then, .. }) = app.modal.take() else { panic!("stale approval accepted") };
+    assert!(app.ws.as_ref().unwrap().sending.is_empty());
+    app.apply(*then);
+    wait(&mut app, "confirmed request", |a| a.ws.as_ref().unwrap().results.contains_key(&id));
+    assert_eq!(app.ws.as_ref().unwrap().results[&id].response.as_ref().unwrap().status, 200);
+    app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().method = HttpMethod::Get;
+    app.apply(Action::StartRun(dir.path().into(), Default::default()));
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    assert!(app.ws.as_ref().unwrap().run.is_none());
+}
+
+#[test]
+fn script_approval_expires_on_reload_and_unsaved_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = setup(dir.path(), "https://api.test");
+    app.apply(Action::CreateRequest(dir.path().into(), "Test".into()));
+    let mut r = find(&app, "Test");
+    r.scripts.pre = "pm.execution.skipRequest()".into();
+    store::save_request(&r).unwrap();
+    app.refresh();
+    assert!(!app.execution_settings().access.scripts);
+    trust_fixture(&mut app, "https://api.test");
+    assert!(app.execution_settings().access.scripts);
+    r.scripts.post = "console.log(1)".into();
+    store::save_request(&r).unwrap();
+    app.refresh();
+    let access = app.execution_settings().access;
+    assert!(!access.scripts && !access.script_secrets && !access.script_network);
+    trust_fixture(&mut app, "https://api.test");
+    app.ws.as_mut().unwrap().drafts.get_mut(&r.id).unwrap().asserts.push("true".into());
+    assert!(!app.execution_settings().access.scripts);
+}
+
+#[test]
+fn scoped_settings_and_cookie_jars_survive_switching_without_crossing_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = serve();
+    let mut app = setup(dir.path(), &base);
+    let mut profile = app.profile();
+    profile.settings.validate_tls = false;
+    profile.settings.allowed_files.push("/chosen".into());
+    profile.protected = true;
+    profile.origins.push(base.clone());
+    let key = app.ws.as_ref().unwrap().scope_key();
+    app.apply(Action::SetProfile(key, profile.clone()));
+    let mut sent = SentRequest { method: "GET".into(), url: format!("{base}/cookie"), ..Default::default() };
+    app.rt.block_on(app.engine.execute(&mut sent, &app.execution_settings())).unwrap();
+    assert_eq!(app.engine.cookies().len(), 1);
+    app.apply(Action::CreateEnvironment("Other".into()));
+    app.apply(Action::SetEnv("Other".into()));
+    assert!(app.engine.cookies().is_empty());
+    assert_eq!(app.profile(), Default::default());
+    app.apply(Action::SetEnv("Local".into()));
+    assert_eq!(app.engine.cookies().len(), 1);
+    assert_eq!(app.profile(), profile);
+    let other = dir.path().join("another");
+    store::init_collection(&other, "Other").unwrap();
+    app.load_workspace(other);
+    assert!(app.engine.cookies().is_empty());
+    assert_eq!(app.profile(), Default::default());
 }

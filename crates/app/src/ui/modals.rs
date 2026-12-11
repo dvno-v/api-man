@@ -168,7 +168,7 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
         Modal::Confirm { title, message, confirm, danger, then } => {
             let ((ok, cancel), dismissed) = dialog(ctx, "confirm", title, "", 420.0, |ui| {
                 ui.add(egui::Label::new(RichText::new(message.as_str()).size(13.0)).wrap());
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                let enter = !matches!(**then, Action::ConfirmedExecution(..)) && ui.input(|i| i.key_pressed(Key::Enter));
                 let (ok, cancel) = buttons(ui, confirm, if *danger { Kind::DangerSolid } else { Kind::Primary }, true);
                 (ok || enter, cancel)
             });
@@ -186,6 +186,7 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
         Modal::Collection { tab } => collection(app, ctx, tab),
         Modal::Folder { tab, draft, .. } => folder(app, ctx, tab, draft),
         Modal::Settings => settings(app, ctx),
+        Modal::Security { origin, review } => security(app, ctx, origin, review),
         Modal::Snippet { request_id, lang } => snippet(app, ctx, request_id, lang),
         Modal::Cookies => cookies(app, ctx),
         Modal::Session { rows } => session(app, ctx, rows),
@@ -378,14 +379,9 @@ fn environments(app: &mut App, ctx: &Context, selected: &mut usize) -> Outcome {
                 ui.add_space(8.0);
                 let secrets = env.values.iter().filter(|v| v.secret).count();
                 let file = env.file_path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                let local = file.replace(".yaml", ".local.yaml");
+
                 let note = if secrets > 0 {
-                    format!(
-                        "{} Saved to environments/{file}. {secrets} secret value{} {} in {local}, which git ignores.",
-                        icon::LOCK_SIMPLE,
-                        if secrets == 1 { "" } else { "s" },
-                        if secrets == 1 { "is kept" } else { "are kept" }
-                    )
+                    format!("{} {secrets} secret value(s). New saves use the OS keyring.", icon::LOCK_SIMPLE)
                 } else {
                     format!("{} Saved to environments/{file}. Mark a value secret with the lock to keep it out of git.", icon::INFO)
                 };
@@ -455,9 +451,10 @@ fn collection(app: &mut App, ctx: &Context, tab: &mut MetaTab) -> Outcome {
                     egui::ScrollArea::vertical().id_salt("cvars").show(ui, |ui| {
                         let mut opts = kv::KvOptions::new(Id::unique("collection-vars"));
                         opts.key_hint = "Variable";
+                        opts.secrets = true;
                         changed |= kv::editor(ui, &mut c.variables, opts);
                         ui.add_space(8.0);
-                        widgets::hint(ui, "Collection variables are committed with the collection. An environment value with the same name wins.");
+                        widgets::hint(ui, "Lock sensitive values to encrypt them locally. Environment values take precedence.");
                     });
                 }
                 MetaTab::Headers => {
@@ -526,13 +523,94 @@ fn folder(app: &mut App, ctx: &Context, tab: &mut MetaTab, draft: &mut Box<apima
     Outcome::Keep
 }
 
+fn security(app: &mut App, ctx: &Context, origin: &mut String, review: &mut String) -> Outcome {
+    let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
+    let key = ws.scope_key();
+    let digest = ws.scripts_digest();
+    let mut profile = app.profile();
+    let env = if ws.active_env.is_empty() { "No environment" } else { &ws.active_env };
+    let subtitle = format!("{}  /  {env}   ·   Saved on this computer", ws.collection.name);
+    let p = Palette::of(ctx);
+    let mut encrypt = false;
+    let (_, dismissed) = dialog(ctx, "security", "Security", &subtitle, 560.0, |ui| {
+        egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+            if !ws.active_env.is_empty() {
+                ui.checkbox(&mut profile.protected, "Protected environment");
+                widgets::hint(ui, "Confirm changes, scripted requests and every collection or folder run.");
+                ui.add_space(12.0);
+            }
+            widgets::caption(ui, "Scripts and assertions");
+            let mut trusted = profile.approved_scripts.as_ref() == Some(&digest);
+            if !trusted {
+                let message = if profile.approved_scripts.is_some() {
+                    "Scripts have changed. Review them again before approving."
+                } else {
+                    "Restricted mode blocks requests that would run JavaScript."
+                };
+                ui.label(RichText::new(message).color(p.amber));
+            }
+            widgets::hint(ui, "Scripts can edit requests, inspect responses and set session variables. Approve only code you trust.");
+            if digest != *review {
+                ui.label(RichText::new("Scripts changed while this dialog was open. Reopen Security after reviewing the changes.").color(p.rose));
+            } else if ui.checkbox(&mut trusted, "I trust this version of the collection’s scripts").changed() {
+                profile.approved_scripts = trusted.then(|| digest.clone());
+                profile.script_secrets = false;
+                profile.script_network = false;
+            }
+            if trusted {
+                ui.indent("script-grants", |ui| {
+                    ui.checkbox(&mut profile.script_secrets, "Allow scripts to read secrets and unmasked responses");
+                    ui.checkbox(&mut profile.script_network, "Allow extra HTTP requests with pm.sendRequest");
+                });
+            }
+            ui.add_space(12.0);
+            widgets::caption(ui, "Approved destinations");
+            widgets::hint(ui, "While secrets are available, requests and redirects need an approved origin. Uploads and script HTTP calls always need one. Include the scheme and any non-default port.");
+            profile.origins.retain(|entry| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(entry).font(theme::mono(12.5)));
+                    !widgets::icon_button(ui, icon::TRASH, "Revoke destination").clicked()
+                }).inner
+            });
+            ui.horizontal(|ui| {
+                widgets::text_field(ui, Id::unique("trusted-origin"), origin, "https://api.example.com", 340.0);
+                let parsed = apiman_core::security::parse_origin(origin);
+                if ui.add_enabled_ui(parsed.is_some(), |ui| widgets::button(ui, None, "Approve", Kind::Ghost)).inner.clicked()
+                    && let Some(entry) = parsed {
+                    if !profile.origins.contains(&entry) {
+                        profile.origins.push(entry);
+                    }
+                    origin.clear();
+                }
+            });
+            if !origin.is_empty() && apiman_core::security::parse_origin(origin).is_none() {
+                widgets::hint(ui, "Enter just the origin. Leave out paths, credentials and query parameters.");
+            }
+            ui.add_space(12.0);
+            widgets::caption(ui, "Local secret storage");
+            widgets::hint(ui, "New saves use the OS keyring. Encrypt existing plaintext local files across this collection. Keep the collection at this path so the keys remain available.");
+            encrypt = widgets::button(ui, Some(icon::LOCK_SIMPLE), "Encrypt existing local files", Kind::Ghost).clicked();
+        });
+    });
+    if profile != app.profile() {
+        app.act(Action::SetProfile(key, profile));
+    }
+    if encrypt {
+        app.act(Action::EncryptLocal);
+    }
+    if dismissed { Outcome::Close } else { Outcome::Keep }
+}
+
 fn settings(app: &mut App, ctx: &Context) -> Outcome {
     let p = Palette::of(ctx);
-    let mut s: RequestSettings = app.app_state.settings.clone();
+    let mut s: RequestSettings = app.settings();
     let mut theme = app.prefs.theme;
     let mut auto_save = app.prefs.auto_save;
     let mut clear = false;
-    let (_, dismissed) = dialog(ctx, "settings", "Settings", "Stored on this machine, not in any collection.", 500.0, |ui| {
+    let subtitle = if let Some(ws) = &app.ws {
+        format!("Requests apply to {} / {} on this machine.", ws.collection.name, if ws.active_env.is_empty() { "No environment" } else { &ws.active_env })
+    } else { "Open a collection to manage security permissions.".into() };
+    let (_, dismissed) = dialog(ctx, "settings", "Settings", &subtitle, 500.0, |ui| {
         widgets::caption(ui, "Appearance");
         ui.add_space(4.0);
         auth::form_row(ui, "Theme", |ui| {
@@ -573,11 +651,13 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
                     }
             }
         });
+        ui.add_enabled_ui(app.ws.is_some(), |ui| {
         auth::form_row(ui, "Verify TLS", |ui| {
             widgets::switch(ui, &mut s.validate_tls);
             if !s.validate_tls {
                 ui.label(RichText::new("Off: certificates aren't checked").size(12.0).color(p.amber));
             }
+        });
         });
         auth::form_row(ui, "Cookie jar", |ui| {
             widgets::switch(ui, &mut s.cookie_jar);
@@ -612,7 +692,7 @@ fn settings(app: &mut App, ctx: &Context) -> Outcome {
         theme.apply(ctx);
     }
     app.prefs.auto_save = auto_save;
-    if s != app.app_state.settings {
+    if s != app.settings() {
         app.act(Action::SetSettings(s));
     }
     if clear {
@@ -657,7 +737,7 @@ pub(crate) fn snippet_code(
         lang,
         allowed: allowed.to_vec(),
         draft: draft.clone(),
-        vars: ws.scopes().flatten(),
+        vars: ws.display_vars(),
         headers: ws.collection.headers.clone(),
         auth: build::effective_auth(draft, &ancestors, &ws.collection),
         root: ws.collection.root_dir.clone(),
@@ -668,7 +748,19 @@ pub(crate) fn snippet_code(
         return code;
     }
     let options = BuildOptions { multipart_boundary: Some("----apiman-boundary".into()), allowed_files: key.allowed.clone() };
-    let code = build::build_request(draft, &ws.collection, &key.vars, &options).map(|sent| codegen::snippet(lang, &sent)).map_err(|e| e.0);
+    let mut safe = draft.clone();
+    let mut vars = key.vars.clone();
+    let mut extracted = Vec::new();
+    apiman_core::credentials::protect_request(&mut safe, &mut extracted);
+    for row in extracted {
+        vars.insert(row.name, apiman_core::credentials::MASK.into());
+    }
+    let redactor = ws.redactor();
+    let code = build::build_request(&safe, &ws.collection, &vars, &options)
+        .map(|mut sent| {
+            redactor.sent(&mut sent);
+            codegen::snippet(lang, &sent)
+        }).map_err(|e| redactor.text(&e.0));
     ctx.data_mut(|d| d.insert_temp(id, Some(SnippetCache { key, code: code.clone() })));
     code
 }
@@ -676,9 +768,9 @@ pub(crate) fn snippet_code(
 fn snippet(app: &mut App, ctx: &Context, request_id: &str, lang: &mut SnippetLang) -> Outcome {
     let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
     let Some(draft) = ws.drafts.get(request_id) else { return Outcome::Close };
-    let allowed = &app.app_state.settings.allowed_files;
+    let allowed = &app.settings().allowed_files;
     let mut copy = None;
-    let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Variables are filled in from the active environment. Scripts are not run.", 720.0, |ui| {
+    let (_, dismissed) = dialog(ctx, "snippet", "Generate code", "Credentials are masked. Replace placeholders before running. Scripts are skipped.", 720.0, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for option in SnippetLang::ALL {
@@ -721,7 +813,7 @@ fn cookies(app: &mut App, ctx: &Context) -> Outcome {
     all.sort_by(|a, b| a.domain.cmp(&b.domain).then(a.name.cmp(&b.name)));
     let mut remove = None;
     let mut clear = false;
-    let enabled = app.app_state.settings.cookie_jar;
+    let enabled = app.settings().cookie_jar;
     let subtitle = if enabled { "Kept for this session and sent back automatically, like a browser." } else { "The cookie jar is off in Settings." };
     let (_, dismissed) = dialog(ctx, "cookies", "Cookies", subtitle, 640.0, |ui| {
         if all.is_empty() {
@@ -742,7 +834,7 @@ fn cookies(app: &mut App, ctx: &Context) -> Outcome {
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
                     ui.label(RichText::new(&c.name).font(theme::medium_font(12.5)));
-                    ui.add(egui::Label::new(RichText::new(&c.value).font(theme::mono(12.0)).color(p.text_dim)).truncate());
+                    ui.add(egui::Label::new(RichText::new(apiman_core::credentials::MASK).font(theme::mono(12.0)).color(p.text_dim)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::icon_button(ui, icon::TRASH, "Delete").clicked() {
                             remove = Some(i);
@@ -774,6 +866,10 @@ fn session(app: &mut App, ctx: &Context, rows: &mut Vec<KeyValue>) -> Outcome {
     // A script may set or remove variables while this is open.
     if rows_to_map(rows) != ws.runtime {
         sync_session_rows(rows, &ws.runtime);
+    }
+    let secrets = ws.scopes().secrets;
+    for row in rows.iter_mut() {
+        row.secret |= secrets.contains(&row.name) || apiman_core::credentials::sensitive(&row.name);
     }
     let subtitle = "Set by scripts with pm.variables.set(). They override every other scope and are forgotten when the app closes.";
     let mut changed = false;

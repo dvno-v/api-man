@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use serde_yaml_ng::Value;
+use serde_json::Value;
 
 use super::yaml::{self, MapBuilder, Node};
 use crate::model::{
@@ -30,7 +30,7 @@ use crate::model::{
 /// Accepts both the map form and the list form; always yields rows.
 pub fn parse_key_values(input: Option<&Value>) -> Vec<KeyValue> {
     match input {
-        Some(Value::Sequence(rows)) => rows
+        Some(Value::Array(rows)) => rows
             .iter()
             .filter_map(|row| {
                 let name = yaml::get_string(row, "name").or_else(|| yaml::get_string(row, "key"))?;
@@ -48,12 +48,9 @@ pub fn parse_key_values(input: Option<&Value>) -> Vec<KeyValue> {
                 })
             })
             .collect(),
-        Some(Value::Mapping(map)) => map
+        Some(Value::Object(map)) => map
             .iter()
-            .filter_map(|(k, v)| {
-                let name = yaml::as_string(k)?;
-                Some(KeyValue::new(name, yaml::as_string(v).unwrap_or_default()))
-            })
+            .map(|(name, v)| KeyValue::new(name, yaml::as_string(v).unwrap_or_default()))
             .collect(),
         _ => Vec::new(),
     }
@@ -100,7 +97,7 @@ pub fn serialize_key_values(rows: &[KeyValue]) -> Option<Node> {
 
 /// `fallback` is what an absent `auth:` block means in this kind of file.
 pub fn parse_auth(input: Option<&Value>, fallback: AuthType) -> Auth {
-    let Some(raw) = input.filter(|v| v.is_mapping()) else {
+    let Some(raw) = input.filter(|v| v.is_object()) else {
         return Auth { kind: fallback, ..Auth::default() };
     };
     let text = |key: &str| yaml::get_string(raw, key).unwrap_or_default();
@@ -147,7 +144,7 @@ pub fn parse_body(input: Option<&Value>) -> Body {
     match input {
         None => Body::none(),
         Some(Value::String(text)) => Body::text(BodyType::Text, text.clone()),
-        Some(raw @ Value::Mapping(_)) => Body {
+        Some(raw @ Value::Object(_)) => Body {
             kind: yaml::get_string(raw, "type").and_then(|t| BodyType::parse(&t)).unwrap_or(BodyType::None),
             text: yaml::get_string(raw, "text").unwrap_or_default(),
             fields: parse_key_values(yaml::get(raw, "fields")),
@@ -188,7 +185,7 @@ fn serialize_scripts(scripts: &Scripts) -> Option<Node> {
 
 fn parse_asserts(input: Option<&Value>) -> Vec<String> {
     match input {
-        Some(Value::Sequence(items)) => {
+        Some(Value::Array(items)) => {
             items.iter().filter_map(yaml::as_string).filter(|s| !s.trim().is_empty()).collect()
         }
         Some(Value::String(text)) => {
@@ -205,7 +202,7 @@ fn parse_asserts(input: Option<&Value>) -> Vec<String> {
 /// Builds a request from one YAML document. `file_path` sets `id` as well.
 pub fn request_from_yaml(text: &str, file_path: &Path, fallback_name: &str) -> Result<RequestNode, String> {
     let raw = yaml::parse(text)?;
-    if !raw.is_mapping() && !raw.is_null() {
+    if !raw.is_object() && !raw.is_null() {
         return Err("expected a mapping at the top level".into());
     }
     let mut request = RequestNode::new(
@@ -379,10 +376,10 @@ pub fn environment_from_yaml(text: &str, file_path: &Path, fallback_name: &str, 
     // up in the folder (a compose file, notes) must not be loaded, and then
     // rewritten as an environment on the next save.
     match &raw {
-        serde_yaml_ng::Value::Null => {}
-        serde_yaml_ng::Value::Mapping(map) => {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(map) => {
             for key in map.keys() {
-                let key = key.as_str().unwrap_or("");
+                let key = key.as_str();
                 if !matches!(key, "name" | "values" | "variables" | "vars") {
                     return Err(format!("not an environment: it has a \u{201c}{key}\u{201d} key"));
                 }

@@ -6,7 +6,7 @@
 //! and sequences indented under their key. That keeps diffs readable and
 //! matches files written by earlier versions of api-man byte for byte.
 
-use serde_yaml_ng::Value;
+use serde_json::Value;
 
 /// A document node. Maps keep insertion order, which is the on-disk order.
 #[derive(Clone, Debug, PartialEq)]
@@ -309,7 +309,10 @@ pub fn parse(text: &str) -> Result<Value, String> {
     }
     let budget = text.len().saturating_mul(4).saturating_add(1 << 20);
     BUDGET.with(|b| b.set(budget));
-    let parsed = serde_yaml_ng::from_str::<Bounded>(text).map(|b| b.0).map_err(|e| e.to_string());
+    // Never reproduce a credential-bearing source line in an error toast.
+    let options = serde_saphyr::options! { with_snippet: false };
+    let parsed = serde_saphyr::from_str_with_options::<Bounded>(text, options)
+        .map(|b| b.0).map_err(|e| e.to_string());
     BUDGET.with(|b| b.set(usize::MAX));
     parsed
 }
@@ -366,7 +369,7 @@ impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
 
     fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
         spend(16)?;
-        Ok(Value::Number(v.into()))
+        Ok(Value::from(v))
     }
 
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
@@ -398,16 +401,17 @@ impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
             spend::<A::Error>(16)?;
             items.push(item);
         }
-        Ok(Value::Sequence(items))
+        Ok(Value::Array(items))
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut out = serde_yaml_ng::Mapping::new();
+        let mut out = serde_json::Map::new();
         while let Some((Bounded(k), Bounded(v))) = map.next_entry()? {
             spend::<A::Error>(32)?;
-            out.insert(k, v);
+            let key = as_string(&k).ok_or_else(|| serde::de::Error::custom("expected a scalar key"))?;
+            out.insert(key, v);
         }
-        Ok(Value::Mapping(out))
+        Ok(Value::Object(out))
     }
 
     fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
@@ -421,7 +425,7 @@ impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
 /// Looks up `key` in a mapping value.
 pub fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
-        Value::Mapping(map) => map.get(key).filter(|v| !v.is_null()),
+        Value::Object(map) => map.get(key).filter(|v| !v.is_null()),
         _ => None,
     }
 }
@@ -432,7 +436,6 @@ pub fn as_string(value: &Value) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
-        Value::Tagged(t) => as_string(&t.value),
         _ => None,
     }
 }
@@ -478,7 +481,8 @@ mod tests {
         let ok = parse("base: &b {x: 1}\nother: *b\n").unwrap();
         assert_eq!(get(&ok, "other"), get(&ok, "base"));
         // And the budget doesn't leak into the next parse.
-        assert!(parse(&"k: v\n".repeat(10)).is_ok());
+        assert!(parse(&"- k: v\n".repeat(10)).is_ok());
+        assert!(parse("key: first\nkey: second").is_err());
     }
 
     #[test]
@@ -569,7 +573,7 @@ mod tests {
         )]);
         let text = emit(&doc);
         let parsed = parse(&text).unwrap();
-        let list = get(&parsed, "list").unwrap().as_sequence().unwrap();
+        let list = get(&parsed, "list").unwrap().as_array().unwrap();
         assert_eq!(as_string(&list[0]).unwrap(), "one\ntwo");
         assert_eq!(get_string(&list[1], "a").unwrap(), "x\ny\n");
         assert_eq!(get_i64(&list[1], "b"), Some(1));

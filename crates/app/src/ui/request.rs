@@ -171,6 +171,18 @@ fn url_bar(app: &mut App, ui: &mut Ui, id: &str, lookup: &VarLookup, p: &Palette
             });
         }
     }
+    // A pasted command must never enter the text widget's undo buffer.
+    if ui.memory(|m| m.has_focus(url_id(id))) {
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                if let egui::Event::Paste(command) = event && codegen::looks_like_curl(command) {
+                    actions.push(Action::ImportCurl(id.to_owned(), command.clone()));
+                    return false;
+                }
+                true
+            });
+        });
+    }
     let sending = ws.sending.contains_key(id);
     let focus_url = ws.ui.focus_url.as_deref() == Some(id);
     if focus_url {

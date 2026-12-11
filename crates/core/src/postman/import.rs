@@ -529,7 +529,7 @@ pub fn import_collection(json: &str) -> Result<ImportResult, ImportError> {
     let name = scalar(info.and_then(|i| i.get("name"))).trim().to_string();
     let request_count = count_requests(&children);
 
-    let collection = Collection {
+    let mut collection = Collection {
         name: if name.is_empty() { "Imported Collection".to_string() } else { name },
         children,
         auth,
@@ -539,26 +539,26 @@ pub fn import_collection(json: &str) -> Result<ImportResult, ImportError> {
         ..Collection::default()
     };
 
+    crate::credentials::protect_collection(&mut collection);
     Ok(ImportResult { collection, warnings, request_count })
 }
 
 pub fn import_environment(json: &str) -> Result<Environment, ImportError> {
     let parsed = parse_json(json)?;
-    let values = match parsed.get("values") {
-        Some(Value::Array(values)) => values,
-        _ => {
+    if !matches!(parsed.get("values"), Some(Value::Array(_))) {
             return Err(ImportError(
                 "File has no `values` array; is this a Postman environment export?".into(),
-            ))
-        }
-    };
+            ));
+    }
 
     let name = scalar(parsed.get("name")).trim().to_string();
-    let local = values.iter().any(|v| v.get("type").and_then(Value::as_str) == Some("secret"));
+    let mut values = key_values(parsed.get("values"));
+    crate::credentials::mark_variables(&mut values);
+    let local = values.iter().any(|v| v.secret);
 
     Ok(Environment {
         name: if name.is_empty() { "Imported".to_string() } else { name },
-        values: key_values(parsed.get("values")),
+        values,
         local,
         ..Environment::default()
     })

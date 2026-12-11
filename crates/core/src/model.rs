@@ -622,6 +622,8 @@ pub struct SentRequest {
     /// (an API key's), dropped like `Authorization` on a redirect elsewhere.
     #[serde(default)]
     pub credential_headers: Vec<String>,
+    #[serde(default)]
+    pub credential_query: Option<String>,
 }
 
 impl SentRequest {
@@ -702,6 +704,7 @@ pub type VarMap = IndexMap<String, String>;
 /// Variable scopes, lowest to highest precedence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VariableScopes {
+    pub secrets: std::collections::BTreeSet<String>,
     pub collection: VarMap,
     pub environment: VarMap,
     /// Set at runtime by scripts; survives for the life of the app session.
@@ -762,6 +765,9 @@ pub fn rows_to_map(rows: &[KeyValue]) -> VarMap {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RequestSettings {
+    /// Computed from local grants for this execution. Never accepted from YAML.
+    #[serde(skip)]
+    pub access: crate::security::Access,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
     pub max_redirects: u32,
@@ -779,6 +785,7 @@ pub struct RequestSettings {
 impl Default for RequestSettings {
     fn default() -> Self {
         RequestSettings {
+            access: Default::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
             max_redirects: 10,

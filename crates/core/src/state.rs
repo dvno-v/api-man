@@ -32,6 +32,7 @@ pub struct AppState {
     /// Selected environment name, per workspace directory.
     pub active_env: IndexMap<String, String>,
     pub settings: RequestSettings,
+    pub profiles: IndexMap<String, crate::security::Profile>,
 }
 
 fn now_ms() -> u64 {
@@ -47,7 +48,11 @@ impl AppState {
     /// Loads from `path`; a missing or corrupt file gives a clean state rather
     /// than refusing to start.
     pub fn load_from(path: &Path) -> AppState {
-        std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        let mut state: Self = std::fs::read_to_string(path).ok()
+            .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        state.settings.validate_tls = true;
+        state.settings.allowed_files.clear();
+        state
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -55,7 +60,7 @@ impl AppState {
             std::fs::create_dir_all(parent).map_err(|e| format!("Could not save settings: {e}"))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, format!("{text}\n")).map_err(|e| format!("Could not save settings: {e}"))
+        crate::store::write_private(path, &format!("{text}\n")).map_err(|e| format!("Could not save settings: {e}"))
     }
 
     /// Moves `root` to the top of the recents and makes it active.
@@ -70,6 +75,8 @@ impl AppState {
     pub fn forget(&mut self, root: &str) {
         self.workspaces.retain(|w| w.root_dir != root);
         self.active_env.shift_remove(root);
+        self.profiles.retain(|key, _| serde_json::from_str::<(String, Option<String>)>(key)
+            .is_ok_and(|(path, _)| path != root));
         if self.active_dir.as_deref() == Some(root) {
             self.active_dir = None;
         }

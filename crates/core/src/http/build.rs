@@ -203,6 +203,15 @@ fn read_file(path: &str, root: &Path, allowed: &[PathBuf]) -> Result<(PathBuf, V
     // Links resolved first: one inside the collection may point anywhere.
     let real = std::fs::canonicalize(&full).map_err(unreadable)?;
     let inside = std::fs::canonicalize(root).is_ok_and(|root| real.starts_with(root));
+    // Local secret files (including legacy plaintext) must never be treated
+    // as collection fixtures, including via a symlink.
+    let name = real.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if name.ends_with(".local.yaml") || name.ends_with(".local.yml") || name.ends_with(".apiman-tmp") {
+        return Err(BuildError("Local secret files cannot be uploaded.".into()));
+    }
+    if !real.is_file() {
+        return Err(BuildError("Choose a regular file for upload.".into()));
+    }
     if !inside && !allowed.contains(&real) {
         return Err(BuildError(format!(
             "Not sending {}: it's outside the collection folder, and a collection can't pick files from elsewhere on your computer. Choose it with the file button to allow it on this computer, or move it into the collection.",
@@ -411,7 +420,10 @@ pub fn build_request(
     headers.set_rows(&resolved_rows(&request.headers, vars));
 
     let ancestors = collection.ancestors(&request.id);
-    let credential = apply_auth(&effective_auth(request, &ancestors, collection), &mut headers, &mut url, vars);
+    let auth = effective_auth(request, &ancestors, collection);
+    let credential = apply_auth(&auth, &mut headers, &mut url, vars);
+    let credential_query = (auth.kind == AuthType::ApiKey && auth.placement == Some(ApiKeyPlacement::Query))
+        .then(|| interpolate(&auth.key, vars));
 
     let body = build_body(request, &mut headers, vars, &collection.root_dir, options)?;
 
@@ -428,6 +440,7 @@ pub fn build_request(
         headers: headers.0,
         body: body.map(Arc::new),
         credential_headers: credential.into_iter().collect(),
+        credential_query,
     })
 }
 
@@ -648,15 +661,20 @@ mod tests {
         };
         assert_eq!(send("files/ok.txt", &[]).unwrap(), b"fine");
         assert_eq!(send("./files/../files/ok.txt", &[]).unwrap(), b"fine");
-        let up = "../".repeat(root.components().count() - 1);
-        let relative_out = format!("{up}{}", secret.strip_prefix("/").unwrap().display());
-        for path in [secret.to_str().unwrap(), "{{key}}", relative_out.as_str(), "files/link"] {
+        std::fs::write(dir.path().join("outside"), "PRIVATE KEY").unwrap();
+        std::fs::write(root.join("collection.local.yaml"), "legacy").unwrap();
+        assert!(send("collection.local.yaml", &[]).unwrap_err().contains("secret files"));
+        for path in [secret.to_str().unwrap(), "{{key}}", "../outside"] {
             let err = send(path, &[]).unwrap_err();
             assert!(err.contains("outside the collection folder"), "{path}: {err}");
         }
         let chosen = std::fs::canonicalize(&secret).unwrap();
         assert_eq!(send(secret.to_str().unwrap(), std::slice::from_ref(&chosen)).unwrap(), b"PRIVATE KEY", "chosen on this computer");
-        assert_eq!(send("files/link", &[chosen]).unwrap(), b"PRIVATE KEY");
+        #[cfg(unix)]
+        {
+            assert!(send("files/link", &[]).unwrap_err().contains("outside the collection folder"));
+            assert_eq!(send("files/link", &[chosen]).unwrap(), b"PRIVATE KEY");
+        }
 
         // The same rule for a multipart file field.
         let mut r = request("https://a.test");

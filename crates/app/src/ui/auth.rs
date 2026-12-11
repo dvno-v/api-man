@@ -66,7 +66,7 @@ pub fn editor(ui: &mut Ui, id: Id, auth: &mut Auth, allow_inherit: bool, inherit
 
     let mut field = |ui: &mut Ui, label: &str, key: &str, value: &mut String, hint: &str, password: bool| {
         form_row(ui, label, |ui| {
-            let r = widgets::text_field_opts(ui, id.with(key), value, hint, field_w, password, vars);
+            let r = widgets::text_field_opts(ui, id.with(key), value, hint, field_w, password && apiman_core::credentials::literal(value), vars);
             if r.changed() {
                 changed = true;
             }
@@ -74,14 +74,14 @@ pub fn editor(ui: &mut Ui, id: Id, auth: &mut Auth, allow_inherit: bool, inherit
     };
 
     match auth.kind {
-        AuthType::Bearer => field(ui, "Token", "token", &mut auth.token, "{{token}}", false),
+        AuthType::Bearer => field(ui, "Token", "token", &mut auth.token, "{{token}}", true),
         AuthType::Basic => {
             field(ui, "Username", "user", &mut auth.username, "username", false);
             field(ui, "Password", "pass", &mut auth.password, "password", true);
         }
         AuthType::ApiKey => {
             field(ui, "Key", "key", &mut auth.key, "X-API-Key", false);
-            field(ui, "Value", "value", &mut auth.value, "{{api_key}}", false);
+            field(ui, "Value", "value", &mut auth.value, "{{api_key}}", true);
             form_row(ui, "Add to", |ui| {
                 let placement = auth.placement.unwrap_or(ApiKeyPlacement::Header);
                 for (option, label) in [(ApiKeyPlacement::Header, "Header"), (ApiKeyPlacement::Query, "Query params")] {

@@ -76,8 +76,10 @@ fn alnum(len: usize) -> String {
 pub fn dynamic_value(name: &str) -> Option<String> {
     let value = match name {
         "$guid" | "$randomUUID" => uuid::Uuid::new_v4().to_string(),
-        "$timestamp" => chrono::Utc::now().timestamp().to_string(),
-        "$isoTimestamp" => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "$timestamp" => time::OffsetDateTime::now_utc().unix_timestamp().to_string(),
+        "$isoTimestamp" => time::OffsetDateTime::now_utc()
+            .format(time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"))
+            .ok()?,
         "$randomInt" => fastrand::u32(0..1000).to_string(),
         "$randomAlphaNumeric" => alnum(1),
         "$randomBoolean" => fastrand::bool().to_string(),

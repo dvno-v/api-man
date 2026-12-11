@@ -409,7 +409,8 @@ impl TreeCx<'_> {
             if active { p.text } else { p.text_dim.lerp_to_gamma(p.text, 0.5) },
         );
 
-        let response = if r.url.is_empty() { response } else { response.on_hover_text_at_pointer(&r.url) };
+        let url = apiman_core::credentials::map_url(&r.url, None, |_| apiman_core::credentials::MASK.into());
+        let response = if url.is_empty() { response } else { response.on_hover_text_at_pointer(&url) };
         response.dnd_set_drag_payload(DragRequest(r.id.clone()));
         if response.dragged() {
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), response.id.with("drag"), egui::PopupAnchor::Pointer).show(|ui| {
@@ -423,7 +424,7 @@ impl TreeCx<'_> {
             self.actions.push(Action::CloseTab(r.id.clone()));
         }
         let id = r.id.clone();
-        let url = r.url.clone();
+
         let file = r.file_path.clone();
         let actions = &mut *self.actions;
         response.context_menu(|ui| {

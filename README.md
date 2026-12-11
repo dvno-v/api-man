@@ -15,14 +15,14 @@ conflict.
 ```
 my-api/
   collection.yaml          name, shared variables, headers, auth, scripts
-  collection.local.yaml    git-ignored: values of secret collection variables
+  collection.local.yaml    git-ignored, encrypted collection secrets
   users/
     folder.yaml            optional: folder auth, scripts, docs
     list-users.yaml
     create-user.yaml
   environments/
     dev.yaml               committed: variable names, non-secret values
-    dev.local.yaml         git-ignored: the secrets
+    dev.local.yaml         git-ignored, encrypted environment secrets
   .gitignore               created for you, excludes the *.local.yaml files
 ```
 
@@ -53,8 +53,7 @@ asserts:
 
 Key/value blocks accept a compact map (as above), or a list when you need to disable a row, mark
 it secret, or attach a file. Files are written back in whichever form loses nothing, so diffs stay
-small. The format is the same one the earlier Electron version wrote, so existing collections open
-unchanged.
+small. Shared YAML remains readable by earlier versions. See [the upgrade instructions](#security-and-upgrading-to-03) before saving local secrets with version 0.3.
 
 ## What it does
 
@@ -70,14 +69,13 @@ unchanged.
   `{{$timestamp}}`, `{{$randomEmail}}`, and the rest) are generated on each send. A strip under
   the URL bar lists any variable the request uses that isn't defined.
 - **Environments**: switch from the top bar. Mark a value secret with the lock and it is written
-  only to the git-ignored `*.local.yaml`, so a team can share an environment's shape without its
+  only to the encrypted, git-ignored `*.local.yaml`, so a team can share an environment's shape without its
   credentials. Collection variables work the same way, through `collection.local.yaml`. An
   environment's two files are paired by file name, so renaming it inside the file keeps its
   secrets, and an imported environment that shares a name with yours comes in as
   "Name (imported)" rather than mixing with it.
 - **Scripting**: pre-request and post-response JavaScript at collection, folder, and request
-  level, run outermost first. Postman's `pm.*` API is implemented, so scripts pasted from Postman
-  run unchanged: `pm.test`, `pm.expect` (chai-style), `pm.response.*`, `pm.environment` /
+  level, run outermost first after local approval. Supported Postman APIs include `pm.test`, `pm.expect` (chai-style), `pm.response.*`, `pm.environment` /
   `pm.collectionVariables` / `pm.variables`, `pm.request` (headers, URL and query, method, raw
   body), `pm.sendRequest`,
   `pm.execution.setNextRequest` / `skipRequest`, and a CryptoJS subset for request signing.
@@ -90,8 +88,8 @@ unchanged.
 - **Assertions**: the Tests tab takes one expression per line, evaluated against `res`, for the
   common "is it a 200" without script boilerplate.
 - **Responses**: status, timing, size, and redirect chain; pretty-printed and highlighted JSON,
-  XML, and HTML; images shown inline; headers, cookies, test results, script console, and exactly
-  what was sent (copyable as cURL). `Ctrl+F` finds text in the body, ignoring case: every match
+  XML, and HTML; images shown inline; headers, cookies, test results, script console, and a masked
+  request preview (copyable as cURL). `Ctrl+F` finds text in the body, ignoring case: every match
   is marked, and `Enter` / `Shift+Enter` step through them. Large and single-line bodies degrade
   gracefully instead of freezing the window.
 - **Cookies**: a session cookie jar like a browser's, with a manager to inspect and delete them.
@@ -131,7 +129,7 @@ Needs Rust 1.95 or newer (egui's minimum).
 
 ```bash
 cargo run --release -p api-man      # build and start the app
-cargo build --release -p api-man    # binary at target/release/api-man
+cargo build --release --locked -p api-man    # binary at target/release/api-man
 ```
 
 On Linux the native file dialogs use the XDG desktop portal, which most desktops provide.
@@ -151,14 +149,17 @@ It uses Rust, Apple's command line tools, and macOS's built-in Perl to read Carg
 Custom Cargo target directories and target architectures are respected; the bundle is placed
 beside the executable (or in `<target-dir>/universal/release` with `--universal`). Installation
 verifies a staged copy and keeps the previous app available for rollback until replacement succeeds.
-The app is signed ad hoc, which is enough on the Mac that built it. Copied to another
-Mac, Gatekeeper blocks the first launch: right-click it and choose *Open*, or run
-`xattr -dr com.apple.quarantine /Applications/api-man.app`.
+The script signs local builds ad hoc. Public macOS distribution requires a separate
+Developer ID signing and notarization step.
 
 ### Tests
 
 ```bash
-cargo test --workspace
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo audit --deny yanked --deny unsound  # requires cargo-audit
+# Run in a disposable OS account with an unlocked credential service
+cargo test --workspace --locked --test native_vault -- --ignored
 ```
 
 This runs the core library's tests (YAML round-trips, request building, the HTTP engine against a
@@ -225,38 +226,81 @@ crates/
 ```
 
 The split is deliberate: anything that decides *what* to send is pure and unit-tested; anything
-that touches a socket or the filesystem is isolated behind it. The UI never blocks: requests and
+that touches a socket or the filesystem is isolated behind it. Requests and
 runs execute on a background Tokio runtime and report back over a channel.
 
 Per-machine preferences (theme, split direction, open tabs) are stored by the app, never in a
 collection, so they can't end up in a commit.
 
-## Security notes
+## Security and upgrading to 0.3
 
-- Scripts run in an embedded QuickJS interpreter with no filesystem, process, or network access
-  beyond `pm.sendRequest`, and a time limit: 5 s of running, plus up to 60 s waiting on timers.
-  A script stuck inside a built-in the interpreter can't interrupt (`join` on a huge array-like)
-  is abandoned after 7 s; it may keep a CPU core busy until api-man restarts, and quitting
-  doesn't wait for it. Console output keeps 5,000 lines or 1 MB per script. That is a guardrail against mistakes, not a security
-  boundary: as with Postman or Bruno, you're running code you or your team wrote. Read the
-  scripts in a third-party collection before running it.
-- Secrets marked in an environment or the collection are written only to the `*.local.yaml`
-  files, owner-only, which the generated `.gitignore` excludes. If git would commit one anyway
-  (it was tracked before, or a later `.gitignore` rule un-ignores it), the app says so. Exports
-  leave secret values blank. Auth values typed directly into a request or the collection land
-  in committed files, so point those at a variable instead.
-- A collection can't reach outside its folder through links: a linked `environments` folder
-  isn't read or written, and the tree and live reload don't follow links.
-- Uploads (file fields and binary bodies) come from inside the collection folder, or from a file
-  you chose with a file button on this computer. A collection you were sent can't name
-  `~/.ssh/id_rsa`, by path, variable, or link, and post it on Send. Settings lists and forgets
-  the files you chose.
-- Turning off TLS verification in Settings applies to the whole app and is flagged while off.
-- `Authorization`, `Proxy-Authorization`, `Cookie`, the API-key header, and headers named like
-  a credential (`X-Api-Key`, `X-Auth-Token`, ...) are dropped when a redirect leaves the
-  origin: another host, another port, or https to http. A `user:password@` in the URL becomes a
-  visible Basic `Authorization` header. Jar cookies follow their own domain
-  rules, and a response can't set a cookie for a public suffix such as `com` or `co.uk`.
+Open **Security** with the lock on the top bar or from the environment menu.
+The settings apply to the current collection and environment on this computer.
+The selection with no environment has its own settings.
+
+1. **Keep secrets local.** Pasted cURL and Postman imports turn recognized credentials
+   into secret variables. The same check runs before saving requests. It covers bearer
+   tokens, Basic passwords, API keys, URL userinfo, authorization and cookie headers,
+   and common sensitive names in query parameters, form fields and JSON string values.
+   Use the lock in Environments or Collection settings for custom names. Shared YAML
+   and Postman exports carry blank secret variables and references.
+2. **Migrate existing secrets.** Choose **Encrypt existing local files** in Security to
+   upgrade the collection's legacy plaintext `*.local.yaml` and `*.local.yml` files.
+   Saving an edited environment or collection also encrypts its local file. Existing shared
+   YAML is unchanged until saved. Inspect older files, exports and Git history for literals.
+   Rotate any credentials that were exposed. Encryption cannot revoke an old token.
+3. **Approve destinations.** Enter an exact origin such as `https://api.example.com` or
+   `http://localhost:3000`. Scheme, host and port must match. Avoid HTTP for real secrets.
+   While secret variables are in scope, requests require an approved origin even when a
+   particular request does not reference them. The check also covers credential headers,
+   cookie sends, uploads, script HTTP calls and redirect hops. Review changes to the
+   destination list as carefully as changes to the collection.
+4. **Review scripts.** Restricted mode blocks a send or run that would execute unapproved
+   JavaScript, including assertions. Inspect the collection, enclosing folders and requests
+   before trusting the current version. Separately enable access to secrets and unmasked
+   responses or extra HTTP calls through `pm.sendRequest`. Retry after granting permission.
+   A change to executable code, including a Git reload or an unsaved edit, invalidates the
+   approval. A running sequence uses the snapshot taken at its start.
+5. **Protect production.** Activate the environment and select **Protected environment**.
+   Look for the red **PROTECTED** badge. POST, PUT, PATCH, DELETE, scripted requests and
+   all folder and collection runs require confirmation. If the reviewed request or environment
+   changes during confirmation, review the new prompt. A server may still change state on GET.
+   Use separate, least-privilege credentials for production.
+
+### Storage and recovery
+
+The app encrypts local secret files using AES-256-GCM. The OS stores the key for each file
+in macOS Keychain, Windows Credential Manager or Linux Secret Service. On Linux, start and
+unlock a Secret Service provider such as GNOME Keyring. Secure saves fail visibly if the
+keyring is unavailable. Unlock it and retry, restarting the app if necessary. Keep the
+original window open until unsaved edits are secure.
+
+Keys are tied to the local file's absolute location and OS account. Use the app to rename
+environments. Before moving a collection or changing computers, make sure you can restore
+the secrets from a separate password manager. Restore the original path to recover files
+moved by mistake. Older versions cannot read encrypted files. Keep them out of Git even
+when encrypted. Without the key, a ciphertext backup alone cannot restore those values.
+
+TLS verification starts enabled. TLS exceptions, file selections and cookie jars are scoped
+to each collection and environment. Previous global TLS exceptions and upload grants are
+discarded. Cookies are kept in memory. Use Settings to clear them or revoke file selections.
+Uploads can read regular files inside the collection or files you selected. Local secret
+files are excluded. Review file paths before sending an unfamiliar request.
+
+### What the controls cover
+
+The Sent pane, generated code, clipboard actions, response text, logs and test output mask
+recognized credentials or known secret values. Saving a displayed text response saves the
+masked copy. Replace placeholders before using a snippet. Explicitly revealing a field shows
+its value. Detection is heuristic. Arbitrary literals in scripts, documentation, custom
+formats, transformed secrets and binary data may escape recognition. Review diffs and
+exports before sharing them. Avoid embedding secrets in scripts or request descriptions.
+
+QuickJS limits memory and running time. A script gets 5 seconds of execution and up to
+60 seconds of timer waits. An uninterruptible built-in can leave a worker busy until restart.
+Console output is limited to 5,000 lines or 1 MB per script. Approved scripts can edit
+requests, inspect responses and change session variables. Grant permissions only to code
+you trust. Local encryption cannot protect against a compromised OS account.
 
 ## Troubleshooting
 

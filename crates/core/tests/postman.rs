@@ -108,7 +108,8 @@ mod import {
     fn reads_the_collection_name_and_variables() {
         let result = import_collection(&postman_export()).unwrap();
         assert_eq!(result.collection.name, "Sample API");
-        assert_eq!(result.collection.variables, vec![KeyValue::new("baseUrl", "https://api.sample.test")]);
+        assert_eq!(result.collection.variables[0], KeyValue::new("baseUrl", "https://api.sample.test"));
+        assert!(result.collection.variables[1].secret);
     }
 
     #[test]
@@ -165,7 +166,10 @@ mod import {
     fn converts_request_level_api_key_auth() {
         let result = import_collection(&postman_export()).unwrap();
         let get_user = request(&result.collection.children[1]);
-        assert_eq!(get_user.auth, Auth::api_key("X-Key", "k", ApiKeyPlacement::Header));
+        let var = &result.collection.variables[1];
+        assert!(var.secret);
+        assert_eq!(var.value, "k");
+        assert_eq!(get_user.auth, Auth::api_key("X-Key", format!("{{{{{}}}}}", var.name), ApiKeyPlacement::Header));
     }
 
     #[test]
@@ -283,7 +287,10 @@ mod import {
             } }]
         });
         let result = import_collection(&json.to_string()).unwrap();
-        assert_eq!(request(&result.collection.children[0]).auth, Auth::basic("u", "p"));
+        let var = &result.collection.variables[0];
+        assert!(var.secret);
+        assert_eq!(var.value, "p");
+        assert_eq!(request(&result.collection.children[0]).auth, Auth::basic("u", format!("{{{{{}}}}}", var.name)));
     }
 
     #[test]
@@ -451,7 +458,11 @@ mod round_trip {
         assert_eq!(second.collection.name, first.collection.name);
         assert_eq!(second.request_count, first.request_count);
         assert_eq!(second.collection.auth, first.collection.auth);
-        assert_eq!(second.collection.variables, first.collection.variables);
+        let mut expected = first.collection.variables.clone();
+        for row in &mut expected {
+            if row.secret { row.value.clear(); }
+        }
+        assert_eq!(second.collection.variables, expected);
         assert_eq!(second.collection.scripts, first.collection.scripts);
 
         let login = request(&folder(&second.collection.children[0]).children[0]);
@@ -576,7 +587,9 @@ mod round_trip {
         let admin = folder(&second.collection.children[0]);
         assert_eq!(admin.auth.kind, AuthType::None);
         assert_eq!(admin.scripts.pre, "console.log(1)\nconsole.log(2)");
-        assert_eq!(folder(&admin.children[0]).auth, Auth::bearer("t"));
+        assert_eq!(first.collection.variables[0].value, "t");
+        assert!(second.collection.variables[0].value.is_empty());
+        assert_eq!(folder(&admin.children[0]).auth, Auth::bearer(format!("{{{{{}}}}}", second.collection.variables[0].name)));
     }
 
     #[test]

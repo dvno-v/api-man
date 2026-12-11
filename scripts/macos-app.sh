@@ -66,7 +66,7 @@ trap 'exit 143' TERM
 # hidden by a successful parser or an executable left from an earlier build.
 build_binary() {
 	messages="$work/cargo.jsonl"
-	cargo build --release -p api-man --bin api-man \
+	cargo build --locked --release -p api-man --bin api-man \
 		--message-format=json-render-diagnostics "$@" >"$messages" || return "$?"
 	binary=$(perl -MJSON::PP -e '
 		binmode STDOUT, ":encoding(UTF-8)";

@@ -109,6 +109,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             });
             (200, vec![("content-type", json.into())], body.to_string().into_bytes())
         }
+        "/redirect-other-port" => (307, vec![("location", "http://127.0.0.1:1/echo".into())], vec![]),
         "/redirect" => (302, vec![("location", "/json".into())], vec![]),
         "/redirect-post" => (302, vec![("location", "/echo".into())], vec![]),
         "/loop" => (302, vec![("location", "/loop".into())], vec![]),

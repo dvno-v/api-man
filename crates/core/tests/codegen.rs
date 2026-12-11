@@ -63,7 +63,7 @@ mod snippets {
     fn python_requests() {
         let text = snippet(SnippetLang::PythonRequests, &post_json());
         assert!(text.starts_with("import requests\n\nresponse = requests.request(\n    \"POST\",\n    \"https://api.test/users\",\n"));
-        assert!(text.contains("        \"Authorization\": \"Bearer abc\",\n"));
+        assert!(text.contains("        \"Authorization\": \"[REDACTED]\",\n"));
         assert!(text.contains("    data=\"{\\\"name\\\""));
         assert!(!snippet(SnippetLang::PythonRequests, &get()).contains("data="));
     }
@@ -339,7 +339,8 @@ mod parsing {
         assert_eq!(r.method.as_str(), sent.method);
         assert_eq!(r.url, sent.url);
         let headers: Vec<(String, String)> = r.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
-        assert_eq!(headers, sent.headers);
+        assert_eq!(headers[0], sent.headers[0]);
+        assert_eq!(headers[1], ("Authorization".into(), "[REDACTED]".into()));
         assert_eq!(Some(r.body.text.into_bytes()), sent.body.map(|b| b.to_vec()));
         assert_eq!(r.body.kind, BodyType::Json);
 

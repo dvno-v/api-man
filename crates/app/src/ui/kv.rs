@@ -4,7 +4,7 @@
 
 use egui::{Align2, CornerRadius, Id, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, vec2};
 
-use apiman_core::KeyValue;
+use apiman_core::{credentials, KeyValue};
 
 use crate::theme::{self, Palette};
 use crate::widgets::{self, VarLookup, icon};
@@ -64,7 +64,12 @@ pub fn take_picked_files(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
 
 /// Shows the table (or bulk text). Returns true when `rows` changed.
 pub fn editor(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: KvOptions<'_>) -> bool {
-    if is_bulk(ui, opts.id) { bulk(ui, rows, &opts) } else { table(ui, rows, &opts) }
+    let private = rows.iter().any(|r| r.secret || credentials::sensitive(&r.name) && credentials::literal(&r.value));
+    if is_bulk(ui, opts.id) {
+        if !private { return bulk(ui, rows, &opts); }
+        widgets::hint(ui, "Use table view to keep sensitive values masked.");
+    }
+    table(ui, rows, &opts)
 }
 
 fn to_bulk(rows: &[KeyValue]) -> String {
@@ -240,9 +245,10 @@ fn table_rows(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bo
         if row.file && opts.files {
             changed |= file_cell(ui, value_rect, row, opts, &p);
         } else {
-            let reveal_id = opts.id.with(("reveal", i));
+            let reveal_id = opts.id.with(("reveal", i, &row.name, &row.value));
             let revealed = ui.ctx().data(|d| d.get_temp::<bool>(reveal_id).unwrap_or(false));
-            let masked = row.secret && !revealed;
+            let private = row.secret || credentials::sensitive(&row.name) && (opts.secrets || credentials::literal(&row.value));
+            let masked = private && !revealed;
             let lookup = opts.vars;
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                 let mut job = match lookup {
@@ -271,7 +277,7 @@ fn table_rows(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bo
                 && out.response.response.hovered() {
                     widgets::var_hover_card(ui, &out.response.response, out.galley_pos, &out.galley, &row.value, l);
                 }
-            if row.secret && !ghost && hovered {
+            if private && !ghost && hovered {
                 let eye = Rect::from_center_size(Pos2::new(actions_x - 16.0, rect.center().y), vec2(22.0, 22.0));
                 let eye_response = ui.put(eye, |ui: &mut Ui| {
                     widgets::icon_button_sized(ui, if revealed { icon::EYE_SLASH } else { icon::EYE }, if revealed { "Hide" } else { "Show" }, 22.0, false)
@@ -302,13 +308,13 @@ fn table_rows(ui: &mut Ui, rows: &mut Vec<KeyValue>, opts: &KvOptions<'_>) -> bo
                     widgets::icon_button_sized(
                         ui,
                         if row.secret { icon::LOCK_SIMPLE } else { icon::LOCK_SIMPLE_OPEN },
-                        if row.secret { "Secret: kept in the git-ignored .local.yaml file. Click to make it shared." } else { "Shared: committed with the collection. Click to make it secret." },
+                        if credentials::sensitive(&row.name) { "Recognized credentials are always protected." } else if row.secret { "Secret. Click to make it shared." } else { "Shared. Click to encrypt locally." },
                         24.0,
                         row.secret,
                     )
                 });
                 if r.clicked() {
-                    row.secret = !row.secret;
+                    row.secret = credentials::sensitive(&row.name) || !row.secret;
                     changed = true;
                 }
                 x += 28.0;

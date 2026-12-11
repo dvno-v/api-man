@@ -14,6 +14,7 @@
 //! Nothing is cached. Every load re-reads the tree, so edits made in an editor
 //! or pulled from git show up on the next refresh.
 
+mod vault;
 pub mod schema;
 pub mod yaml;
 
@@ -62,6 +63,10 @@ enum Access {
     Keep,
     /// The owner only (0600 on Unix), whatever the file had before.
     Private,
+}
+
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
+    write_file(path, text, Access::Private)
 }
 
 fn write_text(path: &Path, text: &str) -> Result<()> {
@@ -286,7 +291,7 @@ pub fn load_collection(root: &Path) -> Result<Collection> {
     collection.auth = meta.auth;
     collection.variables = meta.variables;
     // Secret values live in the git-ignored local file; it wins.
-    if let Some(local) = read_collection_local(root) {
+    if let Some(local) = read_collection_local(root)? {
         for value in local {
             let value = value.secret();
             match collection.variables.iter_mut().find(|v| v.name == value.name) {
@@ -295,6 +300,7 @@ pub fn load_collection(root: &Path) -> Result<Collection> {
             }
         }
     }
+    crate::credentials::mark_variables(&mut collection.variables);
     collection.scripts = meta.scripts;
     collection.docs = meta.docs;
     collection.children = read_tree(root)?;
@@ -306,11 +312,29 @@ fn is_collection_local(name: &str) -> bool {
     is_yaml(name) && strip_yaml(name) == "collection.local"
 }
 
-fn read_collection_local(root: &Path) -> Option<Vec<crate::model::KeyValue>> {
-    ["collection.local.yaml", "collection.local.yml"].into_iter().find_map(|name| {
-        let text = fs::read_to_string(root.join(name)).ok()?;
-        schema::collection_meta_from_yaml(&text, "").ok().map(|m| m.variables)
-    })
+fn read_collection_local(root: &Path) -> Result<Option<Vec<crate::model::KeyValue>>> {
+    for name in ["collection.local.yaml", "collection.local.yml"] {
+        let path = root.join(name);
+        if path.exists() {
+            let text = vault::read(&path)?;
+            let meta = schema::collection_meta_from_yaml(&text, "")
+                .map_err(|_| StoreError(format!("Invalid secrets file {name}")))?;
+            return Ok(Some(meta.variables));
+        }
+    }
+    Ok(None)
+}
+
+pub fn legacy_secrets(path: &Path) -> bool {
+    !path.is_symlink() && read_text(path).is_ok_and(|text| !text.starts_with("api-man:"))
+}
+
+/// Explicit upgrade for existing workspaces. Never rewrite a file just by opening it.
+pub fn encrypt_local_files(root: &Path) -> Result<()> {
+    for file in secret_files(root) {
+        vault::migrate(&file)?;
+    }
+    Ok(())
 }
 
 /// The environments folder, unless it's a link: a collection must not
@@ -356,9 +380,14 @@ pub fn load_environments(root: &Path) -> Result<Vec<Environment>> {
         let path = entry.path();
         // A broken or unreadable environment file is skipped rather than
         // failing the whole workspace.
-        let Ok(text) = read_text(&path) else { continue };
-        if let Ok(env) = schema::environment_from_yaml(&text, &path, fallback, local) {
-            envs.push(env);
+        let text = if local { vault::read(&path)? } else if let Ok(text) = read_text(&path) { text } else { continue };
+        match schema::environment_from_yaml(&text, &path, fallback, local) {
+            Ok(mut env) => {
+                crate::credentials::mark_variables(&mut env.values);
+                envs.push(env);
+            }
+            Err(_) if local => return Err(StoreError(format!("Invalid local secrets file {name}"))),
+            Err(_) => {}
         }
     }
     envs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.local.cmp(&b.local)));
@@ -403,17 +432,44 @@ pub fn load_workspace(root: &Path) -> Result<(Collection, Vec<Environment>)> {
     if environments.iter().any(|e| e.local) {
         let _ = ensure_gitignore(root);
     }
-    Ok((load_collection(root)?, merge_local_environments(environments)))
+    let mut collection = load_collection(root)?;
+    let names = crate::credentials::credential_names(&collection);
+    crate::credentials::mark_references(&mut collection.variables, &names);
+    let mut environments = merge_local_environments(environments);
+    for env in &mut environments {
+        crate::credentials::mark_references(&mut env.values, &names);
+    }
+    Ok((collection, environments))
 }
 
 pub fn save_request(request: &RequestNode) -> Result<()> {
     refuse_unreadable(request, "save")?;
-    write_text(&request.file_path, &schema::request_to_yaml(request))
+    let mut safe = request.clone();
+    let mut vars = Vec::new();
+    crate::credentials::protect_request(&mut safe, &mut vars);
+    if !vars.is_empty() {
+        save_extracted(&request.file_path, vars)?;
+    }
+    write_text(&request.file_path, &schema::request_to_yaml(&safe))
+}
+
+/// Standalone writes (including duplicate, move and rename) also go through
+/// credential protection. Never write a reference before securing its value.
+fn save_extracted(path: &Path, vars: Vec<crate::KeyValue>) -> Result<()> {
+    let root = path.ancestors().skip(1).find(|p| p.join(COLLECTION_FILE).is_file())
+        .ok_or_else(|| StoreError("Save the credentials as secret variables in a collection first.".into()))?;
+    let mut meta = CollectionMeta::of(&load_collection(root)?);
+    meta.variables.extend(vars);
+    save_collection_meta(root, &meta)
 }
 
 /// Writes `collection.yaml`, with the values of secret variables blanked:
 /// those go to the git-ignored [`COLLECTION_LOCAL_FILE`], owner-only.
 pub fn save_collection_meta(root: &Path, meta: &CollectionMeta) -> Result<()> {
+    let mut meta = meta.clone();
+    crate::credentials::mark_variables(&mut meta.variables);
+    crate::credentials::protect_auth(&mut meta.auth, &mut meta.variables);
+    crate::credentials::protect_rows(&mut meta.headers, &mut meta.variables);
     let secrets: Vec<_> = meta.variables.iter().filter(|v| v.secret).cloned().collect();
     let shared = CollectionMeta {
         variables: meta
@@ -428,7 +484,11 @@ pub fn save_collection_meta(root: &Path, meta: &CollectionMeta) -> Result<()> {
     if has_secrets {
         ensure_gitignore(root)?;
         let local = CollectionMeta { variables: secrets, ..CollectionMeta::named(meta.name.clone()) };
-        write_file(&local_path, &schema::collection_meta_to_yaml(&local), Access::Private)?;
+        vault::write(&local_path, &schema::collection_meta_to_yaml(&local))?;
+        let old = root.join("collection.local.yml");
+        if old.exists() {
+            fs::remove_file(&old).map_err(|e| io_err("remove", &old, e))?;
+        }
     }
     write_text(&root.join(COLLECTION_FILE), &schema::collection_meta_to_yaml(&shared))?;
     if !has_secrets {
@@ -451,7 +511,13 @@ pub fn save_folder_meta(dir: &Path, meta: &FolderMeta) -> Result<()> {
         }
         return Ok(());
     }
-    write_text(&path, &schema::folder_meta_to_yaml(meta))
+    let mut meta = meta.clone();
+    let mut vars = Vec::new();
+    crate::credentials::protect_auth(&mut meta.auth, &mut vars);
+    if !vars.is_empty() {
+        save_extracted(&path, vars)?;
+    }
+    write_text(&path, &schema::folder_meta_to_yaml(&meta))
 }
 
 /// Where a new environment called `name` would be written: a stem no file
@@ -501,38 +567,36 @@ fn env_root(env_file: &Path) -> Option<&Path> {
 /// the gitignored `name.local.yaml` gets the secret values. With no secrets
 /// left, a stale local file is removed so it cannot resurrect old values.
 pub fn save_environment(env: &Environment) -> Result<Vec<PathBuf>> {
-    let (shared_path, local_path) = env_paths(env);
+    let mut env = env.clone();
+    crate::credentials::mark_variables(&mut env.values);
+    let (shared_path, local_path) = env_paths(&env);
     if let Some(root) = env_root(&shared_path) {
         env_dir(root)?;
     }
-    let mut written = Vec::new();
-
-    let shared_values = env
-        .values
-        .iter()
-        .map(|v| if v.secret { crate::model::KeyValue { value: String::new(), ..v.clone() } } else { v.clone() })
-        .collect();
-    let shared = Environment { values: shared_values, file_path: shared_path.clone(), local: false, ..env.clone() };
-    write_text(&shared_path, &schema::environment_to_yaml(&shared))?;
-    written.push(shared_path);
-
+    let mut shared = env.clone();
+    shared.file_path = shared_path.clone();
+    shared.local = false;
     let secrets: Vec<_> = env.values.iter().filter(|v| v.secret).cloned().collect();
-    let stale = other_local(&local_path);
-    if stale.exists() {
-        fs::remove_file(&stale).map_err(|e| io_err("remove", &stale, e))?;
-    }
-    if secrets.is_empty() {
-        if local_path.exists() {
-            fs::remove_file(&local_path).map_err(|e| io_err("remove", &local_path, e))?;
+    for row in &mut shared.values {
+        if row.secret {
+            row.value.clear();
         }
-    } else {
-        // "Secret" means git never sees it: make sure of that first.
+    }
+    let mut written = vec![shared_path.clone()];
+    // Establish secure storage before replacing either half of an existing environment.
+    if !secrets.is_empty() {
         if let Some(root) = env_root(&local_path) {
             ensure_gitignore(root)?;
         }
         let local = Environment { values: secrets, file_path: local_path.clone(), local: true, ..env.clone() };
-        write_file(&local_path, &schema::environment_to_yaml(&local), Access::Private)?;
-        written.push(local_path);
+        vault::write(&local_path, &schema::environment_to_yaml(&local))?;
+        written.push(local_path.clone());
+    }
+    write_text(&shared_path, &schema::environment_to_yaml(&shared))?;
+    for path in [other_local(&local_path), local_path] {
+        if !written.contains(&path) && path.exists() {
+            fs::remove_file(&path).map_err(|e| io_err("remove", &path, e))?;
+        }
     }
     Ok(written)
 }
@@ -766,6 +830,7 @@ fn write_nodes(dir: &Path, nodes: &[TreeNode]) -> Result<usize> {
     fs::create_dir_all(dir).map_err(|e| io_err("create", dir, e))?;
     let mut taken = Names::default();
     let mut written = 0;
+    let mut files = Vec::new();
 
     for (index, node) in nodes.iter().enumerate() {
         let reserved: &[&str] = if node.is_folder() { &SKIPPED_DIRS } else { &RESERVED_FILES };
@@ -784,13 +849,33 @@ fn write_nodes(dir: &Path, nodes: &[TreeNode]) -> Result<usize> {
                 save_folder_meta(&child, &meta)?;
             }
             TreeNode::Request(request) => {
-                let mut request = request.clone();
-                request.set_path(dir.join(format!("{base}.yaml")));
-                request.seq = index as i64;
-                save_request(&request)?;
-                written += 1;
+                refuse_unreadable(request, "save")?;
+                files.push((dir.join(format!("{base}.yaml")), index, request));
             }
         }
+    }
+    // Assign names and order sequentially. Once credentials have been
+    // extracted, independent atomic writes can overlap their disk flushes.
+    written += files.len();
+    let write = |batch: &[(PathBuf, usize, &RequestNode)]| -> Result<()> {
+        for (path, index, request) in batch {
+            let mut request = (*request).clone();
+            request.seq = *index as i64;
+            write_text(path, &schema::request_to_yaml(&request))?;
+        }
+        Ok(())
+    };
+    if files.len() < 64 {
+        write(&files)?;
+    } else {
+        std::thread::scope(|scope| -> Result<()> {
+            let jobs: Vec<_> = files.chunks(files.len().div_ceil(8))
+                .map(|batch| scope.spawn(move || write(batch))).collect();
+            for job in jobs {
+                job.join().map_err(|_| StoreError("Import worker stopped".into()))??;
+            }
+            Ok(())
+        })?;
     }
     Ok(written)
 }
@@ -798,7 +883,9 @@ fn write_nodes(dir: &Path, nodes: &[TreeNode]) -> Result<usize> {
 /// Writes a whole collection under `root`. Returns the number of requests written.
 pub fn write_collection(root: &Path, collection: &Collection) -> Result<usize> {
     fs::create_dir_all(root).map_err(|e| io_err("create", root, e))?;
-    save_collection_meta(root, &CollectionMeta::of(collection))?;
+    let mut collection = collection.clone();
+    crate::credentials::protect_collection(&mut collection);
+    save_collection_meta(root, &CollectionMeta::of(&collection))?;
     let written = write_nodes(root, &collection.children)?;
     fs::create_dir_all(root.join(ENV_DIR)).map_err(|e| io_err("create", root, e))?;
     ensure_gitignore(root)?;
@@ -825,6 +912,8 @@ pub fn write_environment(root: &Path, env: &Environment) -> Result<Environment> 
         }
     }
     env.file_path = new_environment_path(root, &env.name);
+    let names = crate::credentials::credential_names(&load_collection(root)?);
+    crate::credentials::mark_references(&mut env.values, &names);
     save_environment(&env)?;
     Ok(env)
 }
@@ -1170,7 +1259,7 @@ mod tests {
         assert!(shared.contains("baseUrl") && shared.contains("apiKey"));
         assert!(!shared.contains("sk-live-secret"));
         let local = fs::read_to_string(dir.path().join(ENV_DIR).join("prod.local.yaml")).unwrap();
-        assert!(local.contains("sk-live-secret"));
+        assert!(!local.contains("sk-live-secret"));
 
         // Editing the merged env (as the UI does) must keep the split.
         let mut merged = merge_local_environments(load_environments(dir.path()).unwrap()).remove(0);
@@ -1183,6 +1272,7 @@ mod tests {
 
         // Un-marking the secret removes the local file, value moves to the shared one.
         for v in &mut merged.values {
+            if v.secret { v.name = "public".into(); }
             v.secret = false;
         }
         save_environment(&merged).unwrap();
@@ -1267,7 +1357,7 @@ mod tests {
         assert_eq!(envs[0].values, vec![KeyValue::new("baseUrl", "https://dev"), KeyValue::new("token", "s3cret").secret()]);
         save_environment(&envs[0]).unwrap();
         assert!(fs::read_to_string(dir.path().join("environments/dev.yaml")).unwrap().contains("https://dev"));
-        assert!(fs::read_to_string(dir.path().join("environments/dev.local.yaml")).unwrap().contains("s3cret"));
+        assert!(!fs::read_to_string(dir.path().join("environments/dev.local.yaml")).unwrap().contains("s3cret"));
     }
 
     #[test]
@@ -1326,7 +1416,7 @@ mod tests {
         let shared = fs::read_to_string(dir.path().join(COLLECTION_FILE)).unwrap();
         assert!(shared.contains("apiKey") && !shared.contains("sk-live-123"), "{shared}");
         let local = dir.path().join(COLLECTION_LOCAL_FILE);
-        assert!(fs::read_to_string(&local).unwrap().contains("sk-live-123"));
+        assert!(!fs::read_to_string(&local).unwrap().contains("sk-live-123"));
         assert_eq!(fs::metadata(&local).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(fs::read_to_string(dir.path().join(".gitignore")).unwrap().contains("collection.local.yaml"));
         let back = load_collection(dir.path()).unwrap();
@@ -1337,7 +1427,7 @@ mod tests {
         write_collection(other.path(), &c).unwrap();
         assert!(!fs::read_to_string(other.path().join(COLLECTION_FILE)).unwrap().contains("sk-live-123"));
         // No secrets left: the local file goes.
-        c.variables[1].secret = false;
+        c.variables.remove(1);
         save_collection_meta(dir.path(), &CollectionMeta::of(&c)).unwrap();
         assert!(!local.exists());
     }
@@ -1374,14 +1464,21 @@ mod tests {
     }
 
     #[test]
-    fn thousands_of_same_named_requests_import_quickly() {
+    fn thousands_of_same_named_requests_import_in_order() {
         let mut c = Collection::new("C", PathBuf::from("/c"));
         c.children = (0..5000).map(|_| TreeNode::Request(RequestNode::new("a", PathBuf::from("/c/a.yaml")))).collect();
         let dir = root();
-        let started = std::time::Instant::now();
         assert_eq!(write_collection(dir.path(), &c).unwrap(), 5000);
-        assert!(dir.path().join("a-5000.yaml").exists());
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        let last = dir.path().join("a-5000.yaml");
+        let request = schema::request_from_yaml(&read_text(&last).unwrap(), &last, "a").unwrap();
+        assert_eq!(request.seq, 4999);
+        // Verify the allocator advances on every collision. Timing 5,000
+        // individual fsyncs measured filesystem latency as much as naming.
+        let mut names = Names::default();
+        for n in 1..=5000 {
+            unique_name("a", &mut names, &[]);
+            assert_eq!(names.next["a"], n + 1);
+        }
     }
 
     #[test]

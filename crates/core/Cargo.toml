@@ -7,8 +7,8 @@ license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-serde_yaml_ng = "0.10"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 indexmap = { version = "2", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
@@ -19,7 +19,7 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 url = "2"
 percent-encoding = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
 fastrand = "2"
 # Already built for uuid; used directly for CryptoJS's WordArray.random.
 getrandom = "0.4"
@@ -34,6 +34,9 @@ sha2 = "0.11"
 sha1 = "0.11"
 md-5 = "0.11"
 hmac = "0.13"
+keyring = "4.2"
+ring = "0.17"
+aho-corasick = "1"
 
 [dev-dependencies]
 tempfile = "3"

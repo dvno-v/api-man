@@ -3,6 +3,10 @@
 
 # Local, secret-bearing environment files inside collections
 **/environments/*.local.yaml
+**/environments/*.local.yml
+**/collection.local.yaml
+**/collection.local.yml
+*.apiman-tmp
 
 *.log
 .DS_Store

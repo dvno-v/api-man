@@ -8,6 +8,7 @@ mod code_editor;
 mod find;
 mod fuzzy;
 mod theme;
+mod security;
 mod ui;
 mod widgets;
 

@@ -27,6 +27,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if app.ws.is_some() {
                         ui.add_space(8.0);
                         environment_menu(app, ui, &p);
+                        if app.profile().protected {
+                            widgets::pill(ui, "PROTECTED", p.rose, p.rose_soft);
+                        }
                         ui.add_space(8.0);
                         let free = ui.available_width();
                         let search_w = (free - 24.0).clamp(160.0, 420.0);
@@ -146,6 +149,9 @@ fn environment_menu(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         }
         ui.separator();
+        if widgets::menu_item(ui, icon::LOCK_SIMPLE, "Security…", false) {
+            actions.push(Action::Show(ModalKind::Security));
+        }
         if widgets::menu_item(ui, icon::PENCIL_SIMPLE, "Manage environments…", false) {
             actions.push(Action::Show(ModalKind::Environments));
         }
@@ -171,7 +177,7 @@ fn right_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
         app.prefs.theme = next;
         next.apply(ui.ctx());
     }
-    if !app.app_state.settings.validate_tls {
+    if !app.settings().validate_tls {
         let r = widgets::icon_button_sized(ui, icon::SHIELD_WARNING, "TLS verification is off: certificates aren't checked. Click to change.", 30.0, false);
         ui.painter().circle_filled(r.rect.right_top() + egui::vec2(-7.0, 7.0), 3.5, p.amber);
         if r.clicked() {
@@ -179,6 +185,9 @@ fn right_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     }
     if app.ws.is_some() {
+        if widgets::icon_button_sized(ui, icon::LOCK_SIMPLE, "Security", 30.0, false).clicked() {
+            app.actions.push(Action::Show(ModalKind::Security));
+        }
         let (glyph, tip) = match app.prefs.split {
             Split::Columns => (icon::SQUARE_SPLIT_HORIZONTAL, "Response beside the request (click to stack)"),
             Split::Rows => (icon::SQUARE_SPLIT_VERTICAL, "Response below the request (click to put beside)"),

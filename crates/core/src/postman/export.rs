@@ -22,6 +22,7 @@ fn key_value(row: &KeyValue) -> Value {
     let mut out = Map::new();
     out.insert("key".into(), Value::String(row.name.clone()));
     out.insert("value".into(), Value::String(row.value.clone()));
+    if row.secret { out.insert("type".into(), Value::String("secret".into())); }
     if !row.enabled {
         out.insert("disabled".into(), Value::Bool(true));
     }
@@ -283,6 +284,8 @@ fn pretty(doc: &Value) -> String {
 }
 
 pub fn export_collection(collection: &Collection) -> String {
+    let mut collection = collection.clone();
+    crate::credentials::protect_collection(&mut collection);
     let mut items = export_nodes(&collection.children);
 
     let shared: Vec<KeyValue> = collection
@@ -329,6 +332,8 @@ pub fn export_collection(collection: &Collection) -> String {
 /// Secret values are left blank: an export is a file to hand to someone,
 /// and the secrets were kept out of the shared files for a reason.
 pub fn export_environment(env: &Environment) -> String {
+    let mut env = env.clone();
+    crate::credentials::mark_variables(&mut env.values);
     let values: Vec<Value> = env
         .values
         .iter()
