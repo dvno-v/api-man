@@ -159,7 +159,7 @@ impl Engine {
             let request = to_reqwest(client, &current, &url)?;
             let response = match tokio::time::timeout_at(deadline, client.execute(request)).await {
                 Err(_) => return Err(timeout()),
-                Ok(Err(err)) => return Err(describe_error(&err, &host, settings.timeout_ms)),
+                Ok(Err(err)) => return Err(describe_error(err, &host, settings.timeout_ms)),
                 Ok(Ok(response)) => response,
             };
             let first_byte_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -199,7 +199,7 @@ impl Engine {
 
             let (raw, mut truncated) = match tokio::time::timeout_at(deadline, read_body(response)).await {
                 Err(_) => return Err(timeout()),
-                Ok(Err(err)) => return Err(describe_error(&err, &host, settings.timeout_ms)),
+                Ok(Err(err)) => return Err(describe_error(err, &host, settings.timeout_ms)),
                 Ok(Ok(read)) => read,
             };
 
@@ -407,13 +407,19 @@ pub fn is_textual(content_type: Option<&str>, body: &[u8]) -> bool {
 }
 
 /// Turns low-level failures into something a person can act on.
-fn describe_error(err: &reqwest::Error, host: &str, timeout_ms: u64) -> RequestError {
+fn describe_error(err: reqwest::Error, host: &str, timeout_ms: u64) -> RequestError {
+    use std::io::ErrorKind;
+    let err = err.without_url();
     if err.is_timeout() {
         return RequestError(format!("Timed out after {timeout_ms} ms waiting for {host}"));
     }
     let mut chain = Vec::new();
-    let mut source: Option<&dyn std::error::Error> = Some(err);
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    let mut socket_error = None;
     while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            socket_error = Some(io.kind());
+        }
         chain.push(e.to_string());
         source = e.source();
     }
@@ -421,12 +427,12 @@ fn describe_error(err: &reqwest::Error, host: &str, timeout_ms: u64) -> RequestE
 
     let message = if all.contains("dns error") || all.contains("failed to lookup") || all.contains("name or service not known") || all.contains("no such host") {
         format!("Could not resolve host {host}")
-    } else if all.contains("connection refused") {
+    } else if socket_error == Some(ErrorKind::ConnectionRefused) || all.contains("connection refused") || all.contains("actively refused") {
         format!("Connection refused by {host}")
-    } else if all.contains("connection reset") {
+    } else if socket_error == Some(ErrorKind::ConnectionReset) || all.contains("connection reset") {
         format!("Connection reset by {host}")
     } else if all.contains("certificate") || all.contains("unknownissuer") || all.contains("invalid peer") {
-        format!("TLS certificate for {host} is not trusted. Turn off certificate validation in Settings to accept it.")
+        format!("TLS certificate for {host} is not trusted. Check the hostname and the server's certificate chain.")
     } else if all.contains("tls") || all.contains("handshake") {
         format!("TLS handshake with {host} failed: {}", chain.last().cloned().unwrap_or_default())
     } else {

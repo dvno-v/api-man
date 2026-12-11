@@ -105,15 +105,22 @@ mod quoting {
     /// Each installed shell must print the value back, byte for byte.
     #[test]
     fn quoted_values_are_literal_in_bash_zsh_and_fish() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let mut tried = 0;
         for shell in ["bash", "zsh", "fish", "sh"] {
-            let Ok(probe) = std::process::Command::new(shell).arg("-c").arg("true").output() else { continue };
+            let Ok(probe) = Command::new(shell).arg("-c").arg("true").output() else { continue };
             if !probe.status.success() {
                 continue;
             }
             tried += 1;
             for value in NASTY {
-                let out = std::process::Command::new(shell).arg("-c").arg(format!("printf '%s' {}", sh(value))).output().unwrap();
+                // Pipe the exact clipboard bytes. A Windows command line adds
+                // a second round of backslash parsing before Git Bash runs.
+                let mut child = Command::new(shell).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                writeln!(child.stdin.take().unwrap(), "printf '%s' {}", sh(value)).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{shell} rejected {}", sh(value));
                 assert_eq!(String::from_utf8_lossy(&out.stdout), *value, "{shell} read {} wrongly", sh(value));
             }
         }
