@@ -133,6 +133,9 @@ cargo build --release --locked -p api-man    # binary at target/release/api-man
 ```
 
 On Linux the native file dialogs use the XDG desktop portal, which most desktops provide.
+Use `sh scripts/linux-release.sh` for a native Linux archive and SHA-256 checksum beside
+the release binary. The packaging script needs Python 3 and GNU tar. Build on a compatible
+Linux distribution for the glibc version you intend to support.
 
 ### macOS app
 

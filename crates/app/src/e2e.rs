@@ -297,7 +297,7 @@ fn renaming_keeps_unsaved_edits_and_a_response_in_flight() {
     let tabs_before = app.ws.as_ref().unwrap().tabs.len();
     app.apply(Action::MoveRequest(new_id.clone(), root.join("users")));
     let moved = find(&app, "List users").id;
-    assert!(moved.contains("/users/"), "{moved}");
+    assert_eq!(Path::new(&moved).parent(), Some(root.join("users").as_path()));
     let ws = app.ws.as_ref().unwrap();
     assert_eq!(ws.tabs.len(), tabs_before);
     assert_eq!(ws.drafts[&moved].url, "{{base_url}}/slow", "the unsaved edit moved with it");
