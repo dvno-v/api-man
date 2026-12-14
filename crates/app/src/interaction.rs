@@ -119,7 +119,7 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
     let base = crate::e2e::serve();
     let fx = fixture(&base);
     let mut h = harness(&fx.root);
-    crate::e2e::trust_fixture(h.state_mut(), &base);
+    crate::e2e::trust_fixture(h.state_mut());
     let login = id_of(&h, "Login");
     let me = id_of(&h, "Who am I");
 
@@ -134,6 +134,18 @@ fn open_from_sidebar_send_with_button_and_shortcut() {
     wait_for(&mut h, "login", |a| a.ws.as_ref().unwrap().results.contains_key(&login));
     assert_eq!(h.state().ws.as_ref().unwrap().runtime.get("token").map(String::as_str), Some("abc123"));
     assert_eq!(h.state().ws.as_ref().unwrap().results[&login].response.as_ref().unwrap().status, 200);
+
+    // The session now knows this token is secret. The viewer and its Copy
+    // button must still give the user exactly what the login endpoint issued.
+    step(&mut h);
+    assert!(h.state().ws.as_ref().unwrap().ui.body_views[&login].view.text.contains("abc123"));
+    click(&mut h, Role::RadioButton, "Raw");
+    let body = r#"{"token":"abc123"}"#;
+    assert_eq!(h.state().ws.as_ref().unwrap().ui.body_views[&login].view.text, body);
+    h.get_by_role_and_label(Role::Button, "Copy body").click();
+    h.step();
+    assert!(h.output().platform_output.commands.iter().any(|cmd| matches!(cmd,
+        egui::OutputCommand::CopyText(text) if text == body)));
 
     // Ctrl+Enter sends the active request.
     click(&mut h, Role::TreeItem, "Who am I");
@@ -468,7 +480,7 @@ fn ctrl_f_finds_in_the_response_body() {
     let base = crate::e2e::serve();
     let fx = fixture(&base);
     let mut h = harness(&fx.root);
-    crate::e2e::trust_fixture(h.state_mut(), &base);
+    crate::e2e::trust_fixture(h.state_mut());
     let me = id_of(&h, "Who am I");
     click(&mut h, Role::TreeItem, "Who am I");
     step(&mut h);

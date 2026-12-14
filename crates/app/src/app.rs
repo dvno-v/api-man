@@ -126,7 +126,7 @@ pub enum Modal {
     Collection { tab: MetaTab },
     Folder { tab: MetaTab, draft: Box<FolderNode> },
     Settings,
-    Security { origin: String, review: String },
+    Security { review: String },
     Snippet { request_id: String, lang: codegen::SnippetLang },
     Cookies,
     /// The dialog's own rows, so unticking or clearing one doesn't make it
@@ -493,6 +493,7 @@ pub enum Action {
     TogglePalette,
     Toast(ToastKind, String),
     Copy(String),
+    CopyResponse(String),
     SaveResponse(String),
     ImportCurl(String, String),
     /// Open the find bar over the active request's response body.
@@ -1665,8 +1666,12 @@ impl App {
             Action::Toast(kind, text) => self.toast(kind, text, ""),
             Action::Copy(text) => {
                 let text = self.ws.as_ref().map(|ws| ws.redactor().text(&text)).unwrap_or(text);
-                self.ctx.copy_text(text);
-                self.toast(ToastKind::Success, "Copied to clipboard", "");
+                self.copy_to_clipboard(text);
+            }
+            Action::CopyResponse(id) => {
+                if let Some(response) = self.response(&id).filter(|r| r.is_text) {
+                    self.copy_to_clipboard(response.text());
+                }
             }
             Action::SaveResponse(id) => self.save_response(&id),
             Action::FindInResponse => {
@@ -1707,7 +1712,7 @@ impl App {
             }
             ModalKind::Collection => Modal::Collection { tab: MetaTab::Variables },
             ModalKind::Settings => Modal::Settings,
-            ModalKind::Security => Modal::Security { origin: String::new(), review: self.ws.as_ref().unwrap().scripts_digest() },
+            ModalKind::Security => Modal::Security { review: self.ws.as_ref().unwrap().scripts_digest() },
             ModalKind::Cookies => Modal::Cookies,
             ModalKind::Session => {
                 let rows = self.ws.as_ref().map(|ws| ws.runtime.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect()).unwrap_or_default();
@@ -1947,8 +1952,17 @@ impl App {
         ws.active = Some(RUNNER_TAB.into());
     }
 
+    fn copy_to_clipboard(&mut self, text: String) {
+        self.ctx.copy_text(text);
+        self.toast(ToastKind::Success, "Copied to clipboard", "");
+    }
+
+    fn response(&self, id: &str) -> Option<&HttpResponse> {
+        self.ws.as_ref()?.results.get(id)?.response.as_ref()
+    }
+
     fn save_response(&mut self, id: &str) {
-        let Some(response) = self.ws.as_ref().and_then(|ws| ws.results.get(id)).and_then(|r| r.response.clone()) else { return };
+        let Some(response) = self.response(id) else { return };
         let ext = match response.content_type().unwrap_or("") {
             ct if ct.contains("json") => "json",
             ct if ct.contains("html") => "html",

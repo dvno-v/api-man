@@ -542,7 +542,7 @@ pub struct ResponseTiming {
     pub first_byte_ms: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HttpResponse {
     pub status: u16,
     pub status_text: String,
@@ -563,7 +563,24 @@ pub struct HttpResponse {
     pub redirects: Vec<String>,
 }
 
+// Response headers and bodies can contain newly minted credentials.
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("body_size", &self.body_size)
+            .field("timing", &self.timing)
+            .finish_non_exhaustive()
+    }
+}
+
 impl HttpResponse {
+    fn into_summary(mut self) -> Self {
+        self.headers = Vec::new();
+        self.body = Arc::default();
+        self
+    }
+
     /// The first value of a header, case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -677,6 +694,8 @@ pub struct ExecResult {
     pub request_id: String,
     pub request_name: String,
     pub sent: Option<SentRequest>,
+    /// Full response for the interactive viewer. Keep only metadata in reports.
+    #[serde(serialize_with = "serialize_response_summary")]
     pub response: Option<HttpResponse>,
     pub tests: Vec<TestResult>,
     pub console: Vec<ConsoleLine>,
@@ -686,13 +705,18 @@ pub struct ExecResult {
     pub skipped: bool,
 }
 
+fn serialize_response_summary<S: serde::Serializer>(
+    response: &Option<HttpResponse>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    response.clone().map(HttpResponse::into_summary).serialize(serializer)
+}
+
 impl ExecResult {
-    /// This result without the request and response bodies, for keeping
+    /// This result without bodies or response headers, for keeping
     /// many: a run's rows and summary, where a 25 MB body each adds up.
     pub fn without_bodies(mut self) -> ExecResult {
-        if let Some(response) = self.response.as_mut() {
-            response.body = Default::default();
-        }
+        self.response = self.response.map(HttpResponse::into_summary);
         if let Some(sent) = self.sent.as_mut() {
             sent.body = None;
         }

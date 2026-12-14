@@ -186,7 +186,7 @@ fn draw(app: &mut App, ctx: &Context, modal: &mut Modal) -> Outcome {
         Modal::Collection { tab } => collection(app, ctx, tab),
         Modal::Folder { tab, draft, .. } => folder(app, ctx, tab, draft),
         Modal::Settings => settings(app, ctx),
-        Modal::Security { origin, review } => security(app, ctx, origin, review),
+        Modal::Security { review } => security(app, ctx, review),
         Modal::Snippet { request_id, lang } => snippet(app, ctx, request_id, lang),
         Modal::Cookies => cookies(app, ctx),
         Modal::Session { rows } => session(app, ctx, rows),
@@ -523,7 +523,7 @@ fn folder(app: &mut App, ctx: &Context, tab: &mut MetaTab, draft: &mut Box<apima
     Outcome::Keep
 }
 
-fn security(app: &mut App, ctx: &Context, origin: &mut String, review: &mut String) -> Outcome {
+fn security(app: &mut App, ctx: &Context, review: &str) -> Outcome {
     let Some(ws) = app.ws.as_ref() else { return Outcome::Close };
     let key = ws.scope_key();
     let digest = ws.scripts_digest();
@@ -550,7 +550,7 @@ fn security(app: &mut App, ctx: &Context, origin: &mut String, review: &mut Stri
                 ui.label(RichText::new(message).color(p.amber));
             }
             widgets::hint(ui, "Scripts can edit requests, inspect responses and set session variables. Approve only code you trust.");
-            if digest != *review {
+            if digest != review {
                 ui.label(RichText::new("Scripts changed while this dialog was open. Reopen Security after reviewing the changes.").color(p.rose));
             } else if ui.checkbox(&mut trusted, "I trust this version of the collection’s scripts").changed() {
                 profile.approved_scripts = trusted.then(|| digest.clone());
@@ -562,29 +562,6 @@ fn security(app: &mut App, ctx: &Context, origin: &mut String, review: &mut Stri
                     ui.checkbox(&mut profile.script_secrets, "Allow scripts to read secrets and unmasked responses");
                     ui.checkbox(&mut profile.script_network, "Allow extra HTTP requests with pm.sendRequest");
                 });
-            }
-            ui.add_space(12.0);
-            widgets::caption(ui, "Approved destinations");
-            widgets::hint(ui, "While secrets are available, requests and redirects need an approved origin. Uploads and script HTTP calls always need one. Include the scheme and any non-default port.");
-            profile.origins.retain(|entry| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(entry).font(theme::mono(12.5)));
-                    !widgets::icon_button(ui, icon::TRASH, "Revoke destination").clicked()
-                }).inner
-            });
-            ui.horizontal(|ui| {
-                widgets::text_field(ui, Id::unique("trusted-origin"), origin, "https://api.example.com", 340.0);
-                let parsed = apiman_core::security::parse_origin(origin);
-                if ui.add_enabled_ui(parsed.is_some(), |ui| widgets::button(ui, None, "Approve", Kind::Ghost)).inner.clicked()
-                    && let Some(entry) = parsed {
-                    if !profile.origins.contains(&entry) {
-                        profile.origins.push(entry);
-                    }
-                    origin.clear();
-                }
-            });
-            if !origin.is_empty() && apiman_core::security::parse_origin(origin).is_none() {
-                widgets::hint(ui, "Enter just the origin. Leave out paths, credentials and query parameters.");
             }
             ui.add_space(12.0);
             widgets::caption(ui, "Local secret storage");

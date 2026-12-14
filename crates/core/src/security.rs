@@ -12,7 +12,6 @@ pub struct Profile {
     pub approved_scripts: Option<String>,
     pub script_secrets: bool,
     pub script_network: bool,
-    pub origins: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,9 +19,6 @@ pub struct Access {
     pub scripts: bool,
     pub script_secrets: bool,
     pub script_network: bool,
-    /// The low-level HTTP client can also be used without a workspace.
-    pub origins: Option<Vec<String>>,
-    pub require_origin: bool,
 }
 
 impl Profile {
@@ -33,23 +29,10 @@ impl Profile {
                 scripts,
                 script_secrets: scripts && self.script_secrets,
                 script_network: scripts && self.script_network,
-                origins: Some(self.origins.clone()),
-                require_origin: false,
             },
             ..self.settings.clone()
         }
     }
-}
-
-pub fn parse_origin(value: &str) -> Option<String> {
-    let url = url::Url::parse(value.trim()).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then(|| url.origin().ascii_serialization())
 }
 
 pub fn fingerprint(data: &impl Serialize) -> String {

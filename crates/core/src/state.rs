@@ -113,6 +113,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_destination_lists_are_ignored_without_losing_profile_settings() {
+        let state: AppState = serde_json::from_str(r#"{
+            "profiles": {"local": {
+                "origins": ["https://old.example"],
+                "protected": true,
+                "settings": {"timeoutMs": 5000}
+            }}
+        }"#).unwrap();
+        let profile = &state.profiles["local"];
+        assert!(profile.protected);
+        assert_eq!(profile.settings.timeout_ms, 5000);
+        assert!(serde_json::to_value(profile).unwrap().get("origins").is_none());
+    }
+
+    #[test]
     fn remembers_most_recent_first_and_forgets() {
         let mut state = AppState::default();
         state.remember(Path::new("/a"), "A");

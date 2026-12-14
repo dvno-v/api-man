@@ -89,7 +89,6 @@ where
 {
     let engine = engine.clone();
     let mut settings = settings.clone();
-    settings.access.require_origin = true;
     settings.cookie_jar &= settings.access.script_secrets;
     let handle = tokio::runtime::Handle::current();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -188,7 +187,6 @@ pub async fn run_request(
             next: None,
         };
     }
-    let mut settings = settings.clone();
     scopes.secrets.extend(collection.variables.iter().filter(|v| v.secret).map(|v| v.name.clone()));
     credentials::request_names(request, &mut scopes.secrets);
     let mut redactor = Redactor::default();
@@ -196,11 +194,7 @@ pub async fn run_request(
     let mut extracted = Vec::new();
     credentials::protect_request(&mut request.clone(), &mut extracted);
     redactor.rows(&extracted);
-    let uploads = request.body.uploads_file();
-    settings.access.require_origin |= !extracted.is_empty() || !scopes.secrets.is_empty()
-        || uploads || scopes.flatten().keys().any(|k| credentials::sensitive(k))
-        || (has_scripts(request, collection) && settings.access.script_secrets);
-    let mut outcome = execute_request(engine, request, collection, scopes, &settings, info).await;
+    let mut outcome = execute_request(engine, request, collection, scopes, settings, info).await;
     redactor.scopes(scopes);
     redactor.result(&mut outcome.result);
     // A login script may put a response token in an arbitrary session
@@ -275,11 +269,6 @@ async fn execute_request(
     };
     apply_header_ops(&mut sent, &header_ops, scopes);
 
-    // Pre-request scripts may introduce credentials or switch to an upload.
-    let mut settings = settings.clone();
-    settings.access.require_origin |= scopes.runtime.keys().any(|k| credentials::sensitive(k))
-        || request.body.uploads_file();
-    let settings = &settings;
     let response = engine.execute(&mut sent, settings).await;
     result.sent = Some(sent.clone());
     let response = match response {
@@ -466,7 +455,7 @@ mod tests {
 
     fn trusted_settings() -> RequestSettings {
         RequestSettings {
-            access: crate::security::Access { scripts: true, script_secrets: true, script_network: true, ..Default::default() },
+            access: crate::security::Access { scripts: true, script_secrets: true, script_network: true },
             ..RequestSettings::default()
         }
     }
@@ -531,7 +520,8 @@ mod tests {
         assert_eq!(events, 4);
         assert_eq!(summary.results.len(), 2);
         let echo: serde_json::Value = serde_json::from_slice(&finished[1].response.as_ref().unwrap().body).unwrap();
-        assert_eq!(echo["headers"]["authorization"], credentials::MASK);
+        assert_eq!(echo["headers"]["authorization"], "Bearer tok-123");
+        assert_eq!(finished[1].sent.as_ref().unwrap().header("authorization"), Some(credentials::MASK));
         // The summary keeps every execution, so not their bodies.
         assert!(summary.results.iter().all(|r| r.response.as_ref().unwrap().body.is_empty()));
         assert_eq!(summary.results[1].response.as_ref().unwrap().status, 200);
@@ -775,7 +765,7 @@ mod permission_tests {
     }
 
     #[tokio::test]
-    async fn secrets_are_usable_on_the_wire_but_hidden_from_scripts_and_results() {
+    async fn the_viewer_gets_the_full_response_while_scripts_and_diagnostics_respect_privacy() {
         let server = TestServer::start();
         let mut r = RequestNode { url: server.url("/echo"), ..Default::default() };
         r.headers.push(KeyValue::new("Custom", "{{private}}"));
@@ -785,21 +775,53 @@ mod permission_tests {
         scopes.secrets.insert("private".into());
         scopes.environment.insert("private".into(), "dummy-private".into());
         for allowed in [false, true] {
-            let access = Access { scripts: true, script_secrets: allowed, origins: Some(vec![server.base.clone()]), ..Default::default() };
+            let access = Access { scripts: true, script_secrets: allowed, ..Default::default() };
             let result = execute(r.clone(), access, &mut scopes).await;
             assert_eq!(result.error, None);
             assert_eq!(scopes.runtime["visible"], allowed.to_string());
             assert_eq!(scopes.runtime["seen"], if allowed { "dummy-private" } else { credentials::MASK });
+            assert!(result.response.as_ref().unwrap().text().contains("dummy-private"));
+            assert!(!result.console[0].text.contains("dummy-private"));
             assert!(!serde_json::to_string(&result).unwrap().contains("dummy-private"));
         }
     }
 
     #[tokio::test]
-    async fn gates_script_network_and_the_destination_after_script_edits() {
+    async fn response_tokens_are_visible_even_when_a_script_only_gets_a_masked_copy() {
         let server = TestServer::start();
         let mut r = RequestNode { url: server.url("/json"), ..Default::default() };
-        r.scripts.pre = format!("await new Promise(ok => pm.sendRequest('{}', (err) => {{ pm.variables.set('blocked', String(!!err)); ok(); }}));", r.url);
-        let mut access = Access { scripts: true, origins: Some(vec![server.base.clone()]), ..Default::default() };
+        r.scripts.post = "const t = pm.response.json().token; pm.variables.set('alias', t); console.log(t)".into();
+        for allowed in [false, true] {
+            let mut scopes = VariableScopes::default();
+            let access = Access { scripts: true, script_secrets: allowed, ..Default::default() };
+            let result = execute(r.clone(), access, &mut scopes).await;
+            assert_eq!(result.error, None);
+            assert_eq!(scopes.runtime["alias"], if allowed { "tok-123" } else { credentials::MASK });
+            let response = result.response.as_ref().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["token"], "tok-123");
+            assert_eq!(result.console[0].text, credentials::MASK);
+            assert!(!serde_json::to_string(&result).unwrap().contains("tok-123"));
+        }
+    }
+
+    #[tokio::test]
+    async fn response_headers_are_available_in_the_viewer_only() {
+        let server = TestServer::start();
+        let r = RequestNode { url: server.url("/set-cookie"), ..Default::default() };
+        let result = execute(r, Access::default(), &mut Default::default()).await;
+        assert_eq!(result.response.as_ref().unwrap().header("set-cookie"), Some("session=abc123; Path=/"));
+        assert!(!format!("{result:?}").contains("abc123"));
+        assert!(!serde_json::to_string(&result).unwrap().contains("abc123"));
+        assert!(result.without_bodies().response.unwrap().headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gates_extra_script_requests_without_restricting_destinations() {
+        let server = TestServer::start();
+        let other = TestServer::start();
+        let mut r = RequestNode { url: server.url("/json"), ..Default::default() };
+        r.scripts.pre = format!("await new Promise(ok => pm.sendRequest('{}', (err) => {{ pm.variables.set('blocked', String(!!err)); ok(); }}));", other.url("/json"));
+        let mut access = Access { scripts: true, ..Default::default() };
         let mut scopes = VariableScopes::default();
         for network in [false, true] {
             access.script_network = network;
@@ -807,15 +829,11 @@ mod permission_tests {
             assert_eq!(result.error, None);
             assert_eq!(scopes.runtime["blocked"], (!network).to_string());
         }
-        access.origins = Some(Vec::new());
-        let result = execute(r.clone(), access.clone(), &mut scopes).await;
-        assert_eq!(result.error, None);
-        assert_eq!(scopes.runtime["blocked"], "true");
-
-        access.origins = Some(vec![server.base.clone()]);
-        r.scripts.pre = "pm.request.url = 'http://127.0.0.1:1/changed'".into();
+        r.scripts.pre = format!("pm.request.url = '{}'", other.url("/echo"));
         r.auth = crate::Auth::bearer("dummy-credential");
         let result = execute(r, access, &mut scopes).await;
-        assert!(result.error.unwrap().contains("Destination blocked"));
+        assert_eq!(result.error, None);
+        assert_eq!(result.sent.unwrap().url, other.url("/echo"));
+        assert_eq!(result.response.unwrap().status, 200);
     }
 }

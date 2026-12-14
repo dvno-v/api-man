@@ -132,7 +132,7 @@ fn body_toolbar(ui: &mut Ui, id: &str, response: &HttpResponse, raw: &mut bool, 
             }
             if response.is_text {
                 if widgets::icon_button(ui, icon::COPY, "Copy body").clicked() {
-                    actions.push(Action::Copy(response.text()));
+                    actions.push(Action::CopyResponse(id.to_string()));
                 }
                 if widgets::icon_button_sized(ui, icon::TEXT_ALIGN_LEFT, if *wrap { "Soft wrap: on" } else { "Soft wrap: off" }, 26.0, *wrap).clicked() {
                     *wrap = !*wrap;

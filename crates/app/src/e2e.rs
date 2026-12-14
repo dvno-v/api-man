@@ -83,12 +83,11 @@ fn find(app: &App, name: &str) -> RequestNode {
     app.ws.as_ref().unwrap().collection.requests().into_iter().find(|r| r.name == name).cloned().unwrap_or_else(|| panic!("no request {name}"))
 }
 
-pub fn trust_fixture(app: &mut App, base: &str) {
+pub fn trust_fixture(app: &mut App) {
     let ws = app.ws.as_ref().unwrap();
     let mut profile = app.profile();
     profile.approved_scripts = Some(ws.scripts_digest());
     profile.script_secrets = true;
-    profile.origins = vec![base.to_string()];
     app.apply(Action::SetProfile(ws.scope_key(), profile));
 }
 
@@ -99,6 +98,32 @@ fn setup(root: &Path, base: &str) -> App {
     let mut app = App::new(egui::Context::default(), Prefs::default(), None);
     app.load_workspace(root.to_path_buf());
     app
+}
+
+#[test]
+fn send_to_different_servers_with_a_session_token_and_no_setup() {
+    let base = serve();
+    let other = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = setup(dir.path(), &base);
+    app.apply(Action::CreateRequest(dir.path().into(), "Profile".into()));
+    let id = find(&app, "Profile").id;
+    let ws = app.ws.as_mut().unwrap();
+    ws.runtime.insert("token".into(), "abc123".into());
+    ws.session_secrets.insert("token".into());
+    ws.drafts.get_mut(&id).unwrap().auth = Auth::bearer("{{token}}");
+
+    for server in [base, other] {
+        app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap().url = format!("{server}/me");
+        app.apply(Action::Send(id.clone()));
+        wait(&mut app, "authenticated request", |a| a.ws.as_ref().unwrap().sending.is_empty());
+        let result = &app.ws.as_ref().unwrap().results[&id];
+        assert_eq!(result.error, None);
+        assert_eq!(result.response.as_ref().unwrap().status, 200);
+        let sent = result.sent.as_ref().unwrap();
+        assert_eq!(sent.url, format!("{server}/me"));
+        assert_eq!(sent.header("Authorization"), Some(apiman_core::credentials::MASK));
+    }
 }
 
 #[test]
@@ -128,7 +153,7 @@ fn create_send_chain_save_rename_run_delete() {
     assert!(yaml.contains("method: POST"), "{yaml}");
     assert!(yaml.contains("url: \"{{base_url}}/login\"") || yaml.contains("url: '{{base_url}}/login'") || yaml.contains("{{base_url}}/login"), "{yaml}");
 
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     // Send it: the script's token lands in the session scope.
     app.apply(Action::Send(login.clone()));
     assert!(app.ws.as_ref().unwrap().sending.contains_key(&login));
@@ -463,7 +488,7 @@ fn a_script_unset_hides_an_environment_value_for_later_sends() {
         draft.url = "{{base_url}}/login".into();
         draft.scripts.post = "pm.environment.unset('base_url')".into();
     }
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     app.apply(Action::Send(id.clone()));
     wait(&mut app, "the first send", |a| a.ws.as_ref().unwrap().sending.is_empty());
     let ws = app.ws.as_ref().unwrap();
@@ -622,7 +647,7 @@ fn each_environment_keeps_its_own_session_variables() {
         draft.scripts.post = "pm.variables.set('token', (pm.environment.get('which') || 'Local') + '-' + pm.response.json().token)".into();
     }
 
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     // Logged in under Local; switching away puts the token away with it.
     app.apply(Action::Send(login.clone()));
     wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
@@ -636,7 +661,7 @@ fn each_environment_keeps_its_own_session_variables() {
     // A login under Prod that finishes after switching back to Local
     // lands in Prod's session, not Local's.
     app.apply(Action::SetEnv("Prod".into()));
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     app.apply(Action::Send(login.clone()));
     app.apply(Action::SetEnv("Local".into()));
     wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
@@ -655,7 +680,7 @@ fn session_aliases_keep_their_privacy_and_stay_with_the_environment_file() {
     let draft = app.ws.as_mut().unwrap().drafts.get_mut(&id).unwrap();
     draft.url = "{{base_url}}/login".into();
     draft.scripts.post = "pm.variables.set('alias', pm.response.json().token)".into();
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     app.apply(Action::Send(id.clone()));
     wait(&mut app, "login", |a| a.ws.as_ref().unwrap().sending.is_empty());
     let ws = app.ws.as_mut().unwrap();
@@ -664,7 +689,7 @@ fn session_aliases_keep_their_privacy_and_stay_with_the_environment_file() {
     let original = ws.active_environment().unwrap().file_path.clone();
     ws.drafts.get_mut(&id).unwrap().scripts.post =
         "pm.variables.set('seen', String(!!pm.variables.get('alias')))".into();
-    trust_fixture(&mut app, &base);
+    trust_fixture(&mut app);
     let profile = apiman_core::security::Profile { script_secrets: false, ..app.profile() };
     app.apply(Action::SetProfile(app.ws.as_ref().unwrap().scope_key(), profile));
     app.apply(Action::Send(id));
@@ -872,14 +897,14 @@ fn script_approval_expires_on_reload_and_unsaved_edits() {
     store::save_request(&r).unwrap();
     app.refresh();
     assert!(!app.execution_settings().access.scripts);
-    trust_fixture(&mut app, "https://api.test");
+    trust_fixture(&mut app);
     assert!(app.execution_settings().access.scripts);
     r.scripts.post = "console.log(1)".into();
     store::save_request(&r).unwrap();
     app.refresh();
     let access = app.execution_settings().access;
     assert!(!access.scripts && !access.script_secrets && !access.script_network);
-    trust_fixture(&mut app, "https://api.test");
+    trust_fixture(&mut app);
     app.ws.as_mut().unwrap().drafts.get_mut(&r.id).unwrap().asserts.push("true".into());
     assert!(!app.execution_settings().access.scripts);
 }
@@ -893,7 +918,6 @@ fn scoped_settings_and_cookie_jars_survive_switching_without_crossing_scopes() {
     profile.settings.validate_tls = false;
     profile.settings.allowed_files.push("/chosen".into());
     profile.protected = true;
-    profile.origins.push(base.clone());
     let key = app.ws.as_ref().unwrap().scope_key();
     app.apply(Action::SetProfile(key, profile.clone()));
     let mut sent = SentRequest { method: "GET".into(), url: format!("{base}/cookie"), ..Default::default() };

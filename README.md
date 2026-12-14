@@ -89,7 +89,9 @@ small. Shared YAML remains readable by earlier versions. See [the upgrade instru
   common "is it a 200" without script boilerplate.
 - **Responses**: status, timing, size, and redirect chain; pretty-printed and highlighted JSON,
   XML, and HTML; images shown inline; headers, cookies, test results, script console, and a masked
-  request preview (copyable as cURL). `Ctrl+F` finds text in the body, ignoring case: every match
+  request preview (copyable as cURL). Body and Headers show the values the API returned,
+  including tokens. Copy body and Save keep those values intact.
+  `Ctrl+F` finds text in the body, ignoring case: every match
   is marked, and `Enter` / `Shift+Enter` step through them. Large and single-line bodies degrade
   gracefully instead of freezing the window.
 - **Cookies**: a session cookie jar like a browser's, with a manager to inspect and delete them.
@@ -252,16 +254,15 @@ The selection with no environment has its own settings.
    Saving an edited environment or collection also encrypts its local file. Existing shared
    YAML is unchanged until saved. Inspect older files, exports and Git history for literals.
    Rotate any credentials that were exposed. Encryption cannot revoke an old token.
-3. **Approve destinations.** Enter an exact origin such as `https://api.example.com` or
-   `http://localhost:3000`. Scheme, host and port must match. Avoid HTTP for real secrets.
-   While secret variables are in scope, requests require an approved origin even when a
-   particular request does not reference them. The check also covers credential headers,
-   cookie sends, uploads, script HTTP calls and redirect hops. Review changes to the
-   destination list as carefully as changes to the collection.
+3. **Check the request URL.** You can send requests to any HTTP or HTTPS destination.
+   The app ignores destination lists saved by earlier versions. Check URLs, inherited
+   auth and upload paths before running a shared collection. Use HTTPS for real secrets.
 4. **Review scripts.** Restricted mode blocks a send or run that would execute unapproved
    JavaScript, including assertions. Inspect the collection, enclosing folders and requests
    before trusting the current version. Separately enable access to secrets and unmasked
-   responses or extra HTTP calls through `pm.sendRequest`. Retry after granting permission.
+   responses or extra HTTP calls through `pm.sendRequest`. To store a login token from
+   `pm.response.json()`, enable **Allow scripts to read secrets and unmasked responses**.
+   You can view and copy the token yourself without granting script access.
    A change to executable code, including a Git reload or an unsaved edit, invalidates the
    approval. A running sequence uses the snapshot taken at its start.
    Session variables that contain recognized login tokens stay masked when a script
@@ -295,11 +296,13 @@ files are excluded. Review file paths before sending an unfamiliar request.
 
 ### What the controls cover
 
-The Sent pane, generated code, clipboard actions, response text, logs and test output mask
-recognized credentials or known secret values. Saving a displayed text response saves the
-masked copy. Snippets skip upload files and the Sent pane hides upload bodies.
-Replace placeholders before using a snippet. Explicitly revealing a field shows
-its value. Detection is heuristic. Arbitrary literals in scripts, documentation, custom
+The Sent pane, generated code, copied snippets, logs and test output mask recognized
+credentials or known secret values. Snippets skip upload files and the Sent pane hides
+upload bodies. Replace placeholders before using a snippet.
+
+The response body and headers can contain tokens, cookies and credentials echoed by the
+server. Check them before sharing your screen, clipboard or saved response files.
+Detection is heuristic. Arbitrary literals in scripts, documentation, custom
 formats, transformed secrets and binary data may escape recognition. Review diffs and
 exports before sharing them. Avoid embedding secrets in scripts or request descriptions.
 

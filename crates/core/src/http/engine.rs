@@ -137,22 +137,12 @@ impl Engine {
                 sent.set_header("Cookie", &cookies);
             }
 
-        // Keep the gate on every redirect, including 307/308 body replays.
-        let mut restricted = settings.access.require_origin || sent.private_url || sent.private_body || sent.credential_query.is_some()
-            || !sent.credential_headers.is_empty();
         let mut current = sent.clone();
         let mut redirects = Vec::new();
         let mut hops = 0u32;
 
         loop {
             let url = Url::parse(&current.url).map_err(|_| RequestError("Not a valid URL".into()))?;
-            restricted |= current.headers.iter().any(|(name, _)| crate::credentials::sensitive(name))
-                || url.query_pairs().any(|(name, _)| crate::credentials::sensitive(&name))
-                || !url.username().is_empty() || url.password().is_some();
-            if restricted && let Some(origins) = &settings.access.origins
-                && !origins.contains(&url.origin().ascii_serialization()) {
-                return Err(RequestError("Destination blocked. Approve its exact origin in Security before sending credentials or script requests.".into()));
-            }
             let host = url.host_str().unwrap_or(&current.url).to_string();
             let timeout = || RequestError(format!("Timed out after {} ms waiting for {host}", settings.timeout_ms));
 
@@ -629,19 +619,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protected_redirect_and_jar_use_the_destination_policy() {
+    async fn follows_cross_origin_redirects_without_forwarding_credentials() {
         let server = TestServer::start();
         let engine = Engine::new();
-        let mut settings = RequestSettings::default();
-        settings.access.origins = Some(vec![server.base.clone()]);
+        let settings = crate::security::Profile::default().execution("");
         let mut r = get(&server.url("/redirect-other-port"));
         r.set_header("Authorization", "Bearer dummy");
-        let err = engine.execute(&mut r, &settings).await.unwrap_err();
-        assert!(err.0.contains("Destination blocked"));
-        engine.execute(&mut get(&server.url("/set-cookie")), &settings).await.unwrap();
-        settings.access.origins = Some(vec![]);
-        let err = engine.execute(&mut get(&server.url("/echo")), &settings).await.unwrap_err();
-        assert!(err.0.contains("Destination blocked"));
+        let response = engine.execute(&mut r, &settings).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.redirects.len(), 1);
+        assert!(json(&response)["headers"].get("authorization").is_none());
     }
 
     #[tokio::test]
@@ -733,7 +720,7 @@ mod tests {
     async fn the_cookie_jar_carries_cookies_between_requests() {
         let server = TestServer::start();
         let engine = Engine::new();
-        let settings = RequestSettings::default();
+        let settings = crate::security::Profile::default().execution("");
         let mut first = get(&server.url("/set-cookie"));
         engine.execute(&mut first, &settings).await.unwrap();
         assert_eq!(engine.cookies().len(), 1);

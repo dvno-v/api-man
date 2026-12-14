@@ -1,4 +1,4 @@
-//! Produce presentation copies after scripts have finished using the wire data.
+//! Mask request previews, restricted script inputs and diagnostic output.
 use crate::credentials::{MASK, map_json, map_url, sensitive};
 use crate::{ExecResult, HttpResponse, KeyValue, SentRequest, VarMap};
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -158,11 +158,15 @@ impl Redactor {
         }
     }
 
-    pub fn response(&self, response: &mut HttpResponse) {
-        self.headers(&mut response.headers, &[]);
+    fn redirects(&self, response: &mut HttpResponse) {
         for url in &mut response.redirects {
             *url = self.url(url, None);
         }
+    }
+
+    pub fn response(&self, response: &mut HttpResponse) {
+        self.headers(&mut response.headers, &[]);
+        self.redirects(response);
         if response.is_text {
             let ct = response.content_type().unwrap_or("").to_owned();
             self.body(&mut response.body, &ct);
@@ -202,7 +206,9 @@ impl Redactor {
                     MASK.into()
                 });
             }
-            self.response(response);
+            // Only mask redirect history here. The viewer, Copy and Save use
+            // the original headers and body even for newly learned secrets.
+            self.redirects(response);
         }
         for line in &mut result.console {
             line.text = self.text(&line.text);
